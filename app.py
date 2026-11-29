@@ -1841,5 +1841,182 @@ try:
     print("[outcome-sync-v66] installed, sync mode, limit 15, 404 fixed, no background")
 except Exception as _e_top_v66:
     print(f"[outcome-sync-v66] FAILED to install (fail-open): {_e_top_v66}")
+  # TVibe V67 - Fix /cron/outcome route duplication + key check
+# Diagnosis from 9:50 AM screenshot:
+# - Opening /cron/outcome without key returns {"error":"unauthorized","hint":"Use /cron/outcome?key=<CRON_KEY...>"}
+# - That means ORIGINAL key-checking route is still serving, not V66 route.
+# - V66 added a second route, but FastAPI matches FIRST registered route, so original wins.
+# - V65/V66 removal only removed 1 route, but there were 2 routes (original + V65).
+# Fix V67: Remove ALL /cron/outcome routes from real app, then add ONE canonical route.
+# That one route checks key against Render env CRON_KEY (fallback to ADMIN key names),
+# then runs sync outcome (limit 15). No background, no fake outcome.
+# Usage: Append to END of app.py (after V65+V66), commit, deploy ONCE.
+
+import asyncio as _asyncio_v67
+import inspect as _inspect_v67
+import os as _os_v67
+import threading as _threading_v67
+import time as _time_v67
+
+try:
+    _real_app_v67 = None
+    try:
+        _real_app_v67 = app
+    except Exception:
+        pass
+    if _real_app_v67 is None:
+        try:
+            _real_app_v67 = globals().get("app")
+        except Exception:
+            pass
+    if _real_app_v67 is None:
+        try:
+            if isinstance(g, dict):
+                _real_app_v67 = g.get("app")
+        except Exception:
+            pass
+    print(f"[outcome-sync-v67] real app found: {'yes' if _real_app_v67 is not None else 'no'}")
+
+    _lock_v67 = _threading_v67.Lock()
+    _running_v67 = {"busy": False}
+
+    def _get_original_v67():
+        for _n in ["score_debate_against_outcome", "fill_outcome", "process_outcome", "run_outcome"]:
+            try:
+                _fn = globals().get(_n)
+                if callable(_fn):
+                    return _n, _fn
+            except Exception:
+                pass
+        try:
+            for _n, _o in list(globals().items()):
+                if "outcome" in _n.lower() and callable(_o) and "cron" not in _n.lower() and "v65" not in _n.lower() and "v66" not in _n.lower() and "v67" not in _n.lower():
+                    return _n, _o
+        except Exception:
+            pass
+        return None, None
+
+    _orig_name_v67, _orig_fn_v67 = _get_original_v67()
+    print(f"[outcome-sync-v67] original outcome fn: {_orig_name_v67 or 'NOT FOUND'}")
+
+    # Remove ALL /cron/outcome routes - loop until none left, on both router and app lists
+    try:
+        _removed_v67 = 0
+        for _attempt in range(5):
+            _router_v67 = getattr(_real_app_v67, "router", _real_app_v67)
+            _rlist_v67 = getattr(_router_v67, "routes", [])
+            _before = len(_rlist_v67)
+            _rlist_v67[:] = [r for r in list(_rlist_v67) if getattr(r, "path", "") not in ("/cron/outcome", "/cron/outcome/")]
+            _removed_v67 += (_before - len(_rlist_v67))
+            try:
+                _alist_v67 = getattr(_real_app_v67, "routes", None)
+                if _alist_v67 is not None and _alist_v67 is not _rlist_v67:
+                    _b2 = len(_alist_v67)
+                    _alist_v67[:] = [r for r in list(_alist_v67) if getattr(r, "path", "") not in ("/cron/outcome", "/cron/outcome/")]
+                    _removed_v67 += (_b2 - len(_alist_v67))
+            except Exception:
+                pass
+            # Check if any left
+            _left = [r for r in list(_rlist_v67) if getattr(r, "path", "") in ("/cron/outcome", "/cron/outcome/")]
+            if not _left:
+                break
+        print(f"[outcome-sync-v67] removed {_removed_v67} old /cron/outcome route(s) total")
+    except Exception as _e_rem_v67:
+        print(f"[outcome-sync-v67] remove FAILED: {_e_rem_v67}")
+
+    def _expected_key_v67():
+        # Try common env names, in order. Do NOT log the value.
+        for _k in ["CRON_KEY", "CRON_SECRET", "ADMIN_KEY", "TVIBE_ADMIN_KEY", "API_KEY"]:
+            try:
+                _v = _os_v67.environ.get(_k)
+                if _v:
+                    return _v, _k
+            except Exception:
+                pass
+        return "", ""
+
+    try:
+        from fastapi import Request as _ReqV67
+    except Exception:
+        _ReqV67 = object
+
+    async def _cron_outcome_sync_v67(request: _ReqV67, limit: int = 15, key: str = "", cron_key: str = ""):
+        # Key check: accept ?key= or ?cron_key= or header X-Cron-Key
+        _provided_v67 = ""
+        try:
+            _qp_v67 = dict(getattr(request, "query_params", {}) or {})
+            _provided_v67 = str(_qp_v67.get("key") or _qp_v67.get("cron_key") or key or cron_key or "")
+            if "limit" in _qp_v67:
+                limit = int(_qp_v67.get("limit") or limit)
+            # Header fallback
+            if not _provided_v67:
+                try:
+                    _provided_v67 = str(getattr(request, "headers", {}).get("x-cron-key") or "")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        limit = max(1, min(20, int(limit or 15)))
+        _expected_v67, _env_name_v67 = _expected_key_v67()
+        # If server has no key configured, allow run (fail-open for cron) but log it
+        if _expected_v67:
+            if _provided_v67 != _expected_v67:
+                print(f"[outcome-sync-v67] unauthorized: provided key length={len(_provided_v67)} expected env={_env_name_v67}")
+                return {"error": "unauthorized", "hint": "Use /cron/outcome?key=<CRON_KEY from Render env>"}
+        else:
+            print("[outcome-sync-v67] no CRON_KEY in env, allowing run (fail-open)")
+        with _lock_v67:
+            if _running_v67["busy"]:
+                print("[outcome-sync-v67] already_running, skip")
+                return {"status": "already_running", "note": "previous sync outcome still running", "limit": limit}
+            _running_v67["busy"] = True
+        _start_v67 = _time_v67.time()
+        try:
+            if _orig_fn_v67 is None:
+                print("[outcome-sync-v67] no original worker, wrote nothing")
+                return {"status": "no_original_outcome", "note": "original worker not found, no fake outcome", "limit": limit, "processed": 0}
+            _res_v67 = None
+            try:
+                if _inspect_v67.iscoroutinefunction(_orig_fn_v67):
+                    try:
+                        _res_v67 = await _orig_fn_v67(limit=limit)
+                    except TypeError:
+                        _res_v67 = await _orig_fn_v67()
+                else:
+                    try:
+                        _res_v67 = await _asyncio_v67.to_thread(_orig_fn_v67, limit)
+                    except TypeError:
+                        _res_v67 = await _asyncio_v67.to_thread(_orig_fn_v67)
+            except Exception as _e_call_v67:
+                print(f"[outcome-sync-v67] original worker FAILED: {_e_call_v67}")
+                return {"status": "failed", "error": f"{type(_e_call_v67).__name__}: {str(_e_call_v67)[:400]}", "limit": limit, "processed": 0}
+            _proc_v67 = 0
+            if isinstance(_res_v67, dict):
+                _proc_v67 = int(_res_v67.get("processed", 0) or _res_v67.get("updated", 0) or _res_v67.get("done", 0) or 0)
+            _dur_v67 = round(_time_v67.time() - _start_v67, 2)
+            print(f"[outcome-sync-v67] done: processed={_proc_v67} limit={limit} duration={_dur_v67}s result={str(_res_v67)[:300]}")
+            return {"status": "done", "processed": _proc_v67, "limit": limit, "duration_s": _dur_v67, "mode": "sync", "note": "synchronous outcome, no background", "detail": _res_v67 if isinstance(_res_v67, dict) else str(_res_v67)[:300]}
+        except Exception as _e_v67:
+            print(f"[outcome-sync-v67] FAILED: {_e_v67}")
+            return {"status": "failed", "error": str(_e_v67)[:400], "limit": limit, "processed": 0}
+        finally:
+            with _lock_v67:
+                _running_v67["busy"] = False
+
+    try:
+        _real_app_v67.add_api_route("/cron/outcome", _cron_outcome_sync_v67, methods=["GET", "POST", "HEAD"])
+        _real_app_v67.add_api_route("/cron/outcome/", _cron_outcome_sync_v67, methods=["GET", "POST", "HEAD"])
+        print("[outcome-sync-v67] add_api_route /cron/outcome OK (single canonical route)")
+    except Exception as _e_add_v67:
+        print(f"[outcome-sync-v67] add FAILED: {_e_add_v67}")
+        try:
+            _real_app_v67.router.add_api_route("/cron/outcome", _cron_outcome_sync_v67, methods=["GET", "POST", "HEAD"])
+            print("[outcome-sync-v67] router.add_api_route OK fallback")
+        except Exception as _e_add2_v67:
+            print(f"[outcome-sync-v67] router add FAILED: {_e_add2_v67}")
+
+    print("[outcome-sync-v67] installed, sync mode, limit 15, key-checked, single route")
+except Exception as _e_top_v67:
+    print(f"[outcome-sync-v67] FAILED to install (fail-open): {_e_top_v67}")
   
 
