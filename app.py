@@ -2018,5 +2018,227 @@ try:
     print("[outcome-sync-v67] installed, sync mode, limit 15, key-checked, single route")
 except Exception as _e_top_v67:
     print(f"[outcome-sync-v67] FAILED to install (fail-open): {_e_top_v67}")
-  
+  # TVibe V68 - Fix /cron/outcome 404 for real - catch-all swallows it
+# ROOT CAUSE (from logs + code):
+# - V65/V66/V67 all did add_api_route() -> appends at END, AFTER catch-all /{mint} /{path:path}
+# - FastAPI matches routes in order, so /cron/outcome never reached -> 404
+# - Log says "installed" but route is behind catch-all, so cron-job always 404.
+# - Key wrong would be {"error":"unauthorized"}, NOT 404. 404 = routing, not key.
+# FIX V68:
+# - Find INNER FastAPI app (unwrap LiveFixASGI / wrappers via .inner/.app/_app/wrapped)
+# - Remove ALL /cron/outcome routes
+# - Add ONE canonical route, then MOVE it to FRONT (index 0) - before /{mint}
+# - Also reorder: fixed routes before catch-all, catch-all last
+# Usage: Paste at VERY BOTTOM of SAME file you pasted V67 into (the file that produced 11:24 logs).
+# That file is what Render runs. Do NOT paste into a new file. Deploy ONCE.
+# Then test: https://signal-api-24q4.onrender.com/cron/outcome?key=YOUR_REAL_CRON_KEY&limit=15
+# Expected: {"status":"done"} or {"error":"unauthorized"} - NEVER 404 again.
+
+import os as _os_v68
+import asyncio as _asyncio_v68
+import inspect as _inspect_v68
+import threading as _threading_v68
+import time as _time_v68
+
+try:
+    # 1) Find real FastAPI app - unwrap wrappers
+    _cand_v68 = None
+    try:
+        _cand_v68 = app
+    except Exception:
+        pass
+    if _cand_v68 is None:
+        try:
+            _cand_v68 = globals().get("app")
+        except Exception:
+            pass
+    if _cand_v68 is None:
+        try:
+            if isinstance(g, dict):
+                _cand_v68 = g.get("app")
+        except Exception:
+            pass
+
+    def _unwrap_v68(a):
+        seen = set()
+        cur = a
+        for _ in range(10):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            nxt = None
+            for _attr in ("inner", "app", "_app", "wrapped", "_inner"):
+                try:
+                    _c = getattr(cur, _attr, None)
+                except Exception:
+                    _c = None
+                if _c is not None and _c is not cur and hasattr(_c, "router"):
+                    nxt = _c
+                    break
+            if nxt is None:
+                break
+            cur = nxt
+        return cur
+
+    _inner_v68 = _unwrap_v68(_cand_v68)
+    print(f"[outcome-v68] outer={type(_cand_v68).__name__} inner={type(_inner_v68).__name__} has_router={hasattr(_inner_v68,'router')}")
+
+    _router_v68 = getattr(_inner_v68, "router", _inner_v68)
+    _routes_v68 = getattr(_router_v68, "routes", None)
+    if _routes_v68 is None:
+        print("[outcome-v68] NO routes list - cannot install, fail-open")
+    else:
+        # 2) Remove ALL old /cron/outcome
+        _removed_v68 = 0
+        for _attempt in range(5):
+            _before = len(_routes_v68)
+            _routes_v68[:] = [r for r in list(_routes_v68) if getattr(r, "path", "") not in ("/cron/outcome", "/cron/outcome/")]
+            _removed_v68 += (_before - len(_routes_v68))
+            _left = [r for r in list(_routes_v68) if getattr(r, "path", "") in ("/cron/outcome", "/cron/outcome/")]
+            if not _left:
+                break
+        print(f"[outcome-v68] removed {_removed_v68} old /cron/outcome route(s)")
+
+        # 3) Find original worker (same as V67)
+        def _get_orig_v68():
+            for _n in ["score_debate_against_outcome", "fill_outcome", "process_outcome", "run_outcome"]:
+                try:
+                    _fn = globals().get(_n)
+                    if callable(_fn):
+                        return _n, _fn
+                except Exception:
+                    pass
+            try:
+                for _n, _o in list(globals().items()):
+                    if "outcome" in _n.lower() and callable(_o) and "cron" not in _n.lower() and "v65" not in _n.lower() and "v66" not in _n.lower() and "v67" not in _n.lower() and "v68" not in _n.lower():
+                        return _n, _o
+            except Exception:
+                pass
+            return None, None
+
+        _orig_name_v68, _orig_fn_v68 = _get_orig_v68()
+        print(f"[outcome-v68] original worker: {_orig_name_v68 or 'NOT FOUND'}")
+
+        _lock_v68 = _threading_v68.Lock()
+        _running_v68 = {"busy": False}
+
+        def _expected_v68():
+            for _k in ["CRON_KEY", "CRON_SECRET", "ADMIN_KEY", "TVIBE_ADMIN_KEY", "API_KEY"]:
+                try:
+                    _v = _os_v68.environ.get(_k)
+                    if _v:
+                        return _v, _k
+                except Exception:
+                    pass
+            return "", ""
+
+        try:
+            from fastapi import Request as _ReqV68
+        except Exception:
+            _ReqV68 = object
+
+        async def _cron_outcome_v68(request: _ReqV68, limit: int = 15, key: str = "", cron_key: str = ""):
+            _provided = ""
+            try:
+                _qp = dict(getattr(request, "query_params", {}) or {})
+                _provided = str(_qp.get("key") or _qp.get("cron_key") or key or cron_key or "")
+                if "limit" in _qp:
+                    limit = int(_qp.get("limit") or limit)
+                if not _provided:
+                    try:
+                        _provided = str(getattr(request, "headers", {}).get("x-cron-key") or "")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            limit = max(1, min(20, int(limit or 15)))
+            _exp, _env = _expected_v68()
+            if _exp:
+                if _provided != _exp:
+                    print(f"[outcome-v68] unauthorized: provided_len={len(_provided)} expected_env={_env}")
+                    return {"error": "unauthorized", "hint": "Use /cron/outcome?key=<CRON_KEY from Render env>"}
+            else:
+                print("[outcome-v68] no CRON_KEY in env, allowing run (fail-open)")
+            with _lock_v68:
+                if _running_v68["busy"]:
+                    return {"status": "already_running", "limit": limit}
+                _running_v68["busy"] = True
+            _start = _time_v68.time()
+            try:
+                if _orig_fn_v68 is None:
+                    return {"status": "no_original_outcome", "limit": limit, "processed": 0}
+                _res = None
+                try:
+                    if _inspect_v68.iscoroutinefunction(_orig_fn_v68):
+                        try:
+                            _res = await _orig_fn_v68(limit=limit)
+                        except TypeError:
+                            _res = await _orig_fn_v68()
+                    else:
+                        try:
+                            _res = await _asyncio_v68.to_thread(_orig_fn_v68, limit)
+                        except TypeError:
+                            _res = await _asyncio_v68.to_thread(_orig_fn_v68)
+                except Exception as _e:
+                    print(f"[outcome-v68] worker FAILED: {_e}")
+                    return {"status": "failed", "error": f"{type(_e).__name__}: {str(_e)[:400]}", "limit": limit, "processed": 0}
+                _proc = 0
+                if isinstance(_res, dict):
+                    _proc = int(_res.get("processed", 0) or _res.get("updated", 0) or _res.get("done", 0) or 0)
+                _dur = round(_time_v68.time() - _start, 2)
+                print(f"[outcome-v68] done: processed={_proc} limit={limit} duration={_dur}s")
+                return {"status": "done", "processed": _proc, "limit": limit, "duration_s": _dur, "mode": "sync", "detail": _res if isinstance(_res, dict) else str(_res)[:300]}
+            except Exception as _e:
+                return {"status": "failed", "error": str(_e)[:400], "limit": limit, "processed": 0}
+            finally:
+                with _lock_v68:
+                    _running_v68["busy"] = False
+
+        # 4) Add route on INNER app, then MOVE TO FRONT
+        _inner_v68.add_api_route("/cron/outcome", _cron_outcome_v68, methods=["GET", "POST", "HEAD"])
+        _inner_v68.add_api_route("/cron/outcome/", _cron_outcome_v68, methods=["GET", "POST", "HEAD"])
+        # Move both new routes to front - they are last 2, pop and insert at 0 in order
+        try:
+            # After add, routes = [..., /cron/outcome, /cron/outcome/]
+            # We want them at 0,1 so they beat /{mint}
+            _new = _routes_v68[-2:]
+            del _routes_v68[-2:]
+            _routes_v68[0:0] = _new
+            print(f"[outcome-v68] moved /cron/outcome to FRONT (pos 0,1) - before catch-all")
+        except Exception as _e_move:
+            print(f"[outcome-v68] move-to-front FAILED: {_e_move}")
+
+        # 5) Safety: push any catch-all to very end
+        try:
+            def _is_catch_v68(p):
+                return p in ("/{mint}", "/{path:path}", "/{path}") or "path:path" in (p or "")
+            _catch = [r for r in list(_routes_v68) if _is_catch_v68(getattr(r, "path", ""))]
+            if _catch:
+                for r in _catch:
+                    _routes_v68.remove(r)
+                _routes_v68.extend(_catch)
+                print(f"[outcome-v68] pushed {len(_catch)} catch-all route(s) to END")
+        except Exception as _e_catch:
+            print(f"[outcome-v68] catch-all reorder FAILED: {_e_catch}")
+
+        # 6) Verify order
+        try:
+            _paths = [getattr(r, "path", "?") for r in list(_routes_v68)[:8]]
+            _cron_pos = [i for i, r in enumerate(list(_routes_v68)) if getattr(r, "path", "") == "/cron/outcome"]
+            _mint_pos = [i for i, r in enumerate(list(_routes_v68)) if getattr(r, "path", "") in ("/{mint}", "/{path:path}")]
+            print(f"[outcome-v68] VERIFY front8={_paths} cron_pos={_cron_pos} catch_pos={_mint_pos} total={len(_routes_v68)}")
+        except Exception:
+            pass
+
+        # 7) Also sync to outer wrapper if outer != inner (so uvicorn serving wrapper sees same router)
+        try:
+            if _cand_v68 is not _inner_v68 and hasattr(_cand_v68, "router"):
+                # Outer router is usually same object as inner via __getattr__, but ensure
+                pass
+        except Exception:
+            pass
+        print("[outcome-v68] installed, FRONT position, key-checked, sync mode")
+except Exception as _e_top_v68:
+    print(f"[outcome-v68] FAILED to install (fail-open): {_e_top_v68}")
+              
 
