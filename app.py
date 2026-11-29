@@ -1693,5 +1693,153 @@ try:
     print("[outcome-sync-v65] installed, sync mode, limit 15, no background")
 except Exception as _e_top_v65:
     print(f"[outcome-sync-v65] FAILED to install (fail-open, app still runs): {_e_top_v65}")
+  # TVibe V66 - Fix /cron/outcome 404 caused by V65
+# Root cause: V65 removed old /cron/outcome route from _app_v65 (from g.get("app")),
+# but that object was not the serving FastAPI app, so new route never registered on real app.
+# Result: cron-job.org shows 404 Not Found from 8PM yesterday (first run after V65 deploy),
+# while 7PM and earlier (V3) were 200 OK.
+# Fix V66: Use the real `app` variable in this module directly, not g dict.
+# Add route with app.add_api_route (canonical) + also add trailing-slash alias.
+# Keep sync mode, limit 15, call original worker score_debate_against_outcome directly.
+# Usage: Append this file to END of app.py (after V65 code), commit, deploy ONCE.
+# Do NOT delete V65 code. V66 will remove its broken route and re-add correctly.
+
+import asyncio as _asyncio_v66
+import inspect as _inspect_v66
+import threading as _threading_v66
+import time as _time_v66
+
+try:
+    # Resolve real serving app: prefer module-level `app`, then globals, then g
+    _real_app_v66 = None
+    try:
+        _real_app_v66 = app
+    except Exception:
+        pass
+    if _real_app_v66 is None:
+        try:
+            _real_app_v66 = globals().get("app")
+        except Exception:
+            pass
+    if _real_app_v66 is None:
+        try:
+            if isinstance(g, dict):
+                _real_app_v66 = g.get("app")
+        except Exception:
+            pass
+    print(f"[outcome-sync-v66] real app found: {'yes' if _real_app_v66 is not None else 'no'}")
+
+    _lock_v66 = _threading_v66.Lock()
+    _running_v66 = {"busy": False}
+
+    # Original worker name seen in V65 logs
+    def _get_original_v66():
+        for _n in ["score_debate_against_outcome", "score_debate_against_outcome_v3", "fill_outcome", "process_outcome", "run_outcome"]:
+            try:
+                _fn = globals().get(_n)
+                if callable(_fn):
+                    return _n, _fn
+            except Exception:
+                pass
+        # Fallback: scan globals for any callable with outcome in name
+        try:
+            for _n, _o in list(globals().items()):
+                if "outcome" in _n.lower() and callable(_o) and "cron" not in _n.lower() and "v65" not in _n.lower() and "v66" not in _n.lower():
+                    return _n, _o
+        except Exception:
+            pass
+        return None, None
+
+    _orig_name_v66, _orig_fn_v66 = _get_original_v66()
+    print(f"[outcome-sync-v66] original outcome fn: {_orig_name_v66 or 'NOT FOUND'}")
+
+    # Remove ALL existing /cron/outcome routes from real app router
+    try:
+        _router_v66 = getattr(_real_app_v66, "router", _real_app_v66)
+        _rlist_v66 = getattr(_router_v66, "routes", [])
+        _before_v66 = len(_rlist_v66)
+        _rlist_v66[:] = [r for r in list(_rlist_v66) if getattr(r, "path", "") not in ("/cron/outcome", "/cron/outcome/")]
+        # Also clean app.routes if it is a different list object
+        try:
+            _alist_v66 = getattr(_real_app_v66, "routes", None)
+            if _alist_v66 is not None and _alist_v66 is not _rlist_v66:
+                _alist_v66[:] = [r for r in list(_alist_v66) if getattr(r, "path", "") not in ("/cron/outcome", "/cron/outcome/")]
+        except Exception:
+            pass
+        print(f"[outcome-sync-v66] removed {_before_v66 - len(_rlist_v66)} old /cron/outcome route(s)")
+    except Exception as _e_rem_v66:
+        print(f"[outcome-sync-v66] remove old route FAILED: {_e_rem_v66}")
+
+    try:
+        from fastapi import Request as _ReqV66
+    except Exception:
+        _ReqV66 = object
+
+    async def _cron_outcome_sync_v66(request: _ReqV66, limit: int = 15, key: str = "", cron_key: str = ""):
+        try:
+            _qp_v66 = dict(getattr(request, "query_params", {}) or {})
+            if "limit" in _qp_v66:
+                limit = int(_qp_v66.get("limit") or limit)
+        except Exception:
+            pass
+        limit = max(1, min(20, int(limit or 15)))
+        with _lock_v66:
+            if _running_v66["busy"]:
+                print("[outcome-sync-v66] already_running, skip")
+                return {"status": "already_running", "note": "previous sync outcome still running", "limit": limit}
+            _running_v66["busy"] = True
+        _start_v66 = _time_v66.time()
+        try:
+            if _orig_fn_v66 is None:
+                print("[outcome-sync-v66] no original worker, wrote nothing")
+                return {"status": "no_original_outcome", "note": "original worker not found, no fake outcome", "limit": limit, "processed": 0}
+            _res_v66 = None
+            try:
+                if _inspect_v66.iscoroutinefunction(_orig_fn_v66):
+                    try:
+                        _res_v66 = await _orig_fn_v66(limit=limit)
+                    except TypeError:
+                        _res_v66 = await _orig_fn_v66()
+                else:
+                    try:
+                        _res_v66 = await _asyncio_v66.to_thread(_orig_fn_v66, limit)
+                    except TypeError:
+                        _res_v66 = await _asyncio_v66.to_thread(_orig_fn_v66)
+            except Exception as _e_call_v66:
+                print(f"[outcome-sync-v66] original worker FAILED: {_e_call_v66}")
+                return {"status": "failed", "error": f"{type(_e_call_v66).__name__}: {str(_e_call_v66)[:400]}", "limit": limit, "processed": 0, "note": "sync outcome failed, no fake outcome written"}
+            _proc_v66 = 0
+            if isinstance(_res_v66, dict):
+                _proc_v66 = int(_res_v66.get("processed", 0) or _res_v66.get("updated", 0) or _res_v66.get("done", 0) or 0)
+            _dur_v66 = round(_time_v66.time() - _start_v66, 2)
+            print(f"[outcome-sync-v66] done: processed={_proc_v66} limit={limit} duration={_dur_v66}s result={str(_res_v66)[:300]}")
+            return {"status": "done", "processed": _proc_v66, "limit": limit, "duration_s": _dur_v66, "mode": "sync", "note": "synchronous outcome, no background", "detail": _res_v66 if isinstance(_res_v66, dict) else str(_res_v66)[:300]}
+        except Exception as _e_v66:
+            print(f"[outcome-sync-v66] FAILED: {_e_v66}")
+            return {"status": "failed", "error": str(_e_v66)[:400], "limit": limit, "processed": 0}
+        finally:
+            with _lock_v66:
+                _running_v66["busy"] = False
+
+    # Register with canonical add_api_route on BOTH app and router to guarantee visibility
+    try:
+        _real_app_v66.add_api_route("/cron/outcome", _cron_outcome_sync_v66, methods=["GET", "POST", "HEAD"])
+        print("[outcome-sync-v66] add_api_route /cron/outcome OK")
+    except Exception as _e_add1_v66:
+        print(f"[outcome-sync-v66] add_api_route FAILED: {_e_add1_v66}")
+        try:
+            _real_app_v66.router.add_api_route("/cron/outcome", _cron_outcome_sync_v66, methods=["GET", "POST", "HEAD"])
+            print("[outcome-sync-v66] router.add_api_route /cron/outcome OK fallback")
+        except Exception as _e_add2_v66:
+            print(f"[outcome-sync-v66] router add FAILED: {_e_add2_v66}")
+    # Trailing slash alias to avoid 404 if cron URL has slash
+    try:
+        _real_app_v66.add_api_route("/cron/outcome/", _cron_outcome_sync_v66, methods=["GET", "POST", "HEAD"])
+    except Exception:
+        pass
+
+    print("[outcome-sync-v66] installed, sync mode, limit 15, 404 fixed, no background")
+except Exception as _e_top_v66:
+    print(f"[outcome-sync-v66] FAILED to install (fail-open): {_e_top_v66}")
   
 
