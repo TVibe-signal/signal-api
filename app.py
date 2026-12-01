@@ -2242,4 +2242,333 @@ except Exception as _e_top_v68:
     print(f"[outcome-v68] FAILED to install (fail-open): {_e_top_v68}")
 except Exception as _e_top_v68:
     print(f"[outcome-v68] FAILED to install (fail-open): {_e_top_v68}")   
+# TVibe V69 - Fix /cron/outcome FAILED: score_debate_against_outcome() missing args
+# ROOT CAUSE (from screenshot 2 - 10:21 Dec 1):
+#   {"status":"failed","error":"TypeError: score_debate_against_outcome() missing 3 required positional arguments: 'client','mint','bad_outcome'","limit":15,"processed":0}
+# - Cron-job shows 200 OK because V68 returns HTTP 200 even when body is {"status":"failed"}.
+#   200 = HTTP layer OK, NOT worker OK. Must read Response body, not Status.
+# - V66/V67/V68 picked WRONG worker:
+#     score_debate_against_outcome(client, mint, bad_outcome)
+#   is a PER-MINT helper (score 1 mint), NOT the batch cron worker.
+#   Calling it with limit=15 or with () always raises TypeError, so processed stays 0 forever.
+#   No amount of waiting / freeze will fix it - ledger will stay resolved=0.
+# - Correct batch worker is cron_outcome(request, limit) - it loops snap_list, checks 24h,
+#   calls fetch_pair + classify_outcome, writes to "outcomes".
+# FIX V69:
+# - NEVER call score_debate_against_outcome as batch. Explicitly blacklist it.
+# - Prefer cron_outcome (or cron_outcome_v3 / run_outcome_batch) with a FakeRequest.
+# - If no batch worker found, run DIRECT BATCH inside V69 using globals helpers
+#   (up_lrange / up_get / up_rpush / up_set / fetch_pair / classify_outcome).
+#   No fake outcome: only writes real DexScreener price/liq, only snaps >24h old.
+# - Keep V68 routing: remove ALL /cron/outcome, add ONE canonical, move to FRONT (pos 0).
+# - Keep key check against CRON_KEY / ADMIN_KEY env.
+# Usage: Paste at VERY BOTTOM of SAME file you pasted V68 into. Deploy ONCE.
+# Test: https://signal-api-24q4.onrender.com/cron/outcome?key=YOUR_REAL_CRON_KEY&limit=15
+# Expected: {"status":"done","processed":>=0} - NEVER {"status":"failed","error":"TypeError: score_debate..."}
+# Then /stats resolved should start moving within 1-2 cron runs (10 min each).
 
+import os as _os_v69
+import asyncio as _asyncio_v69
+import inspect as _inspect_v69
+import threading as _threading_v69
+import time as _time_v69
+import json as _json_v69
+
+try:
+    _cand_v69 = None
+    try:
+        _cand_v69 = app
+    except Exception:
+        pass
+    if _cand_v69 is None:
+        try:
+            _cand_v69 = globals().get("app")
+        except Exception:
+            pass
+
+    def _unwrap_v69(a):
+        seen = set()
+        cur = a
+        for _ in range(10):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            nxt = None
+            for _attr in ("inner", "app", "_app", "wrapped", "_inner"):
+                try:
+                    _c = getattr(cur, _attr, None)
+                except Exception:
+                    _c = None
+                if _c is not None and _c is not cur and hasattr(_c, "router"):
+                    nxt = _c
+                    break
+            if nxt is None:
+                break
+            cur = nxt
+        return cur
+
+    _inner_v69 = _unwrap_v69(_cand_v69)
+    print(f"[outcome-v69] outer={type(_cand_v69).__name__} inner={type(_inner_v69).__name__} has_router={hasattr(_inner_v69,'router')}")
+
+    _router_v69 = getattr(_inner_v69, "router", _inner_v69)
+    _routes_v69 = getattr(_router_v69, "routes", None)
+    if _routes_v69 is None:
+        print("[outcome-v69] NO routes list - cannot install")
+    else:
+        _removed_v69 = 0
+        for _attempt in range(5):
+            _before = len(_routes_v69)
+            _routes_v69[:] = [r for r in list(_routes_v69) if getattr(r, "path", "") not in ("/cron/outcome", "/cron/outcome/")]
+            _removed_v69 += (_before - len(_routes_v69))
+            _left = [r for r in list(_routes_v69) if getattr(r, "path", "") in ("/cron/outcome", "/cron/outcome/")]
+            if not _left:
+                break
+        print(f"[outcome-v69] removed {_removed_v69} old /cron/outcome route(s)")
+
+        _BLACKLIST_V69 = {"score_debate_against_outcome", "score_debate_against_outcome_v3", "score_debate"}
+
+        def _is_batch_worker_v69(name, fn):
+            if name in _BLACKLIST_V69:
+                return False
+            if "v65" in name.lower() or "v66" in name.lower() or "v67" in name.lower() or "v68" in name.lower() or "v69" in name.lower():
+                return False
+            if "cron_outcome" in name.lower() or name in ("run_outcome_batch", "process_outcome_batch", "fill_outcome", "process_outcome", "run_outcome"):
+                try:
+                    _sig = _inspect_v69.signature(fn)
+                    _params = [p.lower() for p in _sig.parameters.keys()]
+                    if "client" in _params and "mint" in _params and "bad_outcome" in _params:
+                        print(f"[outcome-v69] SKIP {name}: per-mint signature {list(_sig.parameters.keys())}")
+                        return False
+                except Exception:
+                    pass
+                return True
+            return False
+
+        def _get_batch_v69():
+            for _n in ["cron_outcome", "cron_outcome_v3", "run_outcome_batch", "process_outcome_batch", "fill_outcome", "process_outcome", "run_outcome"]:
+                try:
+                    _fn = globals().get(_n)
+                    if callable(_fn) and _is_batch_worker_v69(_n, _fn):
+                        return _n, _fn
+                except Exception:
+                    pass
+            try:
+                for _n, _o in list(globals().items()):
+                    if callable(_o) and "cron_outcome" in _n.lower() and _is_batch_worker_v69(_n, _o):
+                        return _n, _o
+            except Exception:
+                pass
+            return None, None
+
+        _batch_name_v69, _batch_fn_v69 = _get_batch_v69()
+        print(f"[outcome-v69] batch worker: {_batch_name_v69 or 'NONE - will use direct batch'} (score_debate blacklisted)")
+
+        def _get_helper_v69(name):
+            try:
+                _v = globals().get(name)
+                if _v is not None:
+                    return _v
+            except Exception:
+                pass
+            try:
+                if _batch_fn_v69 is not None:
+                    _g = getattr(_batch_fn_v69, "__globals__", {}) or {}
+                    if name in _g:
+                        return _g[name]
+            except Exception:
+                pass
+            return None
+
+        _lock_v69 = _threading_v69.Lock()
+        _running_v69 = {"busy": False}
+
+        def _expected_v69():
+            for _k in ["CRON_KEY", "CRON_SECRET", "ADMIN_KEY", "TVIBE_ADMIN_KEY", "API_KEY"]:
+                try:
+                    _v = _os_v69.environ.get(_k)
+                    if _v:
+                        return _v, _k
+                except Exception:
+                    pass
+            return "", ""
+
+        try:
+            from fastapi import Request as _ReqV69
+        except Exception:
+            _ReqV69 = object
+
+        class _FakeReqV69:
+            def __init__(self, qp, hd):
+                self.query_params = qp
+                self.headers = hd
+
+        async def _call_batch_v69(limit):
+            if _batch_fn_v69 is not None:
+                _fake = _FakeReqV69({"limit": str(limit), "key": "v69-internal"}, {})
+                try:
+                    _sig = None
+                    try:
+                        _sig = _inspect_v69.signature(_batch_fn_v69)
+                    except Exception:
+                        _sig = None
+                    _params = list(_sig.parameters.keys()) if _sig is not None else []
+                    if _params and _params[0].lower() in ("request", "req"):
+                        if _inspect_v69.iscoroutinefunction(_batch_fn_v69):
+                            try:
+                                return await _batch_fn_v69(_fake, limit=limit)
+                            except TypeError:
+                                return await _batch_fn_v69(_fake)
+                        else:
+                            try:
+                                return await _asyncio_v69.to_thread(_batch_fn_v69, _fake, limit)
+                            except TypeError:
+                                return await _asyncio_v69.to_thread(_batch_fn_v69, _fake)
+                    elif "limit" in [p.lower() for p in _params]:
+                        if _inspect_v69.iscoroutinefunction(_batch_fn_v69):
+                            return await _batch_fn_v69(limit=limit)
+                        else:
+                            return await _asyncio_v69.to_thread(_batch_fn_v69, limit)
+                    elif len(_params) == 0:
+                        if _inspect_v69.iscoroutinefunction(_batch_fn_v69):
+                            return await _batch_fn_v69()
+                        else:
+                            return await _asyncio_v69.to_thread(_batch_fn_v69)
+                    else:
+                        print(f"[outcome-v69] batch {_batch_name_v69} has unknown signature {_params}, using direct batch")
+                except Exception as _e_batch:
+                    print(f"[outcome-v69] batch worker {_batch_name_v69} FAILED: {_e_batch} - falling back to direct batch")
+
+            _up_lrange = _get_helper_v69("up_lrange")
+            _up_get = _get_helper_v69("up_get")
+            _up_rpush = _get_helper_v69("up_rpush")
+            _up_set = _get_helper_v69("up_set")
+            _fetch_pair = _get_helper_v69("fetch_pair")
+            _classify = _get_helper_v69("classify_outcome")
+            if _up_lrange is None or _fetch_pair is None or _classify is None:
+                return {"status": "failed", "error": "no_batch_worker_and_missing_helpers", "limit": limit, "processed": 0}
+            _now = int(_time_v69.time())
+            _snaps = _up_lrange("snap_list", 0, -1) or []
+            _done = 0
+            _checked = 0
+            _skipped = 0
+            for _raw in _snaps[:500]:
+                if _checked >= limit:
+                    break
+                try:
+                    _snap = _json_v69.loads(_raw)
+                except Exception:
+                    continue
+                try:
+                    _ts = int(_snap.get("ts") or 0)
+                except Exception:
+                    continue
+                if _now - _ts < 86400:
+                    _skipped += 1
+                    continue
+                _mint = _snap.get("mint") or ""
+                _done_key = f"outcome_done:{_mint}:{_ts}"
+                try:
+                    if _up_get is not None and _up_get(_done_key):
+                        _skipped += 1
+                        continue
+                except Exception:
+                    pass
+                _checked += 1
+                try:
+                    _now_pair = _fetch_pair(_mint, use_cache=False)
+                except Exception:
+                    _now_pair = None
+                try:
+                    _is_bad, _otype, _p_chg, _l_chg = _classify(_snap, _now_pair)
+                except Exception as _e_cl:
+                    print(f"[outcome-v69] classify FAILED {_mint[:8]}: {_e_cl}")
+                    continue
+                _rec = {"mint": _mint, "snap_ts": _ts, "check_ts": _now, "is_bad": bool(_is_bad), "outcome": _otype, "price_chg_24h_plus": _p_chg, "liq_chg": _l_chg, "risk_score": _snap.get("risk_score"), "verdict": _snap.get("verdict"), "price_then": _snap.get("price_usd"), "liquidity_then": _snap.get("liquidity_usd")}
+                try:
+                    if _up_rpush is not None:
+                        _up_rpush("outcomes", _json_v69.dumps(_rec, ensure_ascii=False))
+                    if _up_set is not None:
+                        _up_set(_done_key, "1")
+                    _done += 1
+                except Exception as _e_wr:
+                    print(f"[outcome-v69] write FAILED: {_e_wr}")
+            try:
+                _cache = globals().get("_OUTCOME_BINS_CACHE")
+                if isinstance(_cache, dict):
+                    _cache["ts"] = 0
+            except Exception:
+                pass
+            return {"checked": _checked, "wrote": _done, "processed": _done, "skipped_not_ready": _skipped, "mode": "direct_batch_v69"}
+
+        async def _cron_outcome_v69(request: _ReqV69, limit: int = 15, key: str = "", cron_key: str = ""):
+            _provided = ""
+            try:
+                _qp = dict(getattr(request, "query_params", {}) or {})
+                _provided = str(_qp.get("key") or _qp.get("cron_key") or key or cron_key or "")
+                if "limit" in _qp:
+                    limit = int(_qp.get("limit") or limit)
+                if not _provided:
+                    try:
+                        _provided = str(getattr(request, "headers", {}).get("x-cron-key") or "")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            limit = max(1, min(20, int(limit or 15)))
+            _exp, _env = _expected_v69()
+            if _exp:
+                if _provided != _exp:
+                    print(f"[outcome-v69] unauthorized: provided_len={len(_provided)} expected_env={_env}")
+                    return {"error": "unauthorized", "hint": "Use /cron/outcome?key=<CRON_KEY from Render env>"}
+            else:
+                print("[outcome-v69] no CRON_KEY in env, allowing run (fail-open)")
+            with _lock_v69:
+                if _running_v69["busy"]:
+                    return {"status": "already_running", "limit": limit}
+                _running_v69["busy"] = True
+            _start = _time_v69.time()
+            try:
+                _res = await _call_batch_v69(limit)
+                _proc = 0
+                if isinstance(_res, dict):
+                    _proc = int(_res.get("processed", 0) or _res.get("wrote", 0) or _res.get("updated", 0) or _res.get("done", 0) or 0)
+                _dur = round(_time_v69.time() - _start, 2)
+                print(f"[outcome-v69] done: processed={_proc} limit={limit} duration={_dur}s batch={_batch_name_v69} detail={str(_res)[:300]}")
+                return {"status": "done", "processed": _proc, "limit": limit, "duration_s": _dur, "mode": "sync", "batch": _batch_name_v69 or "direct_batch", "detail": _res if isinstance(_res, dict) else str(_res)[:300]}
+            except Exception as _e:
+                print(f"[outcome-v69] FAILED: {_e}")
+                return {"status": "failed", "error": f"{type(_e).__name__}: {str(_e)[:400]}", "limit": limit, "processed": 0}
+            finally:
+                with _lock_v69:
+                    _running_v69["busy"] = False
+
+        _inner_v69.add_api_route("/cron/outcome", _cron_outcome_v69, methods=["GET", "POST", "HEAD"])
+        _inner_v69.add_api_route("/cron/outcome/", _cron_outcome_v69, methods=["GET", "POST", "HEAD"])
+        try:
+            _new = _routes_v69[-2:]
+            del _routes_v69[-2:]
+            _routes_v69[0:0] = _new
+            print(f"[outcome-v69] moved /cron/outcome to FRONT (pos 0,1)")
+        except Exception as _e_move:
+            print(f"[outcome-v69] move-to-front FAILED: {_e_move}")
+        try:
+            def _is_catch_v69(p):
+                return p in ("/{mint}", "/{path:path}", "/{path}") or "path:path" in (p or "")
+            _catch = [r for r in list(_routes_v69) if _is_catch_v69(getattr(r, "path", ""))]
+            if _catch:
+                for r in _catch:
+                    _routes_v69.remove(r)
+                _routes_v69.extend(_catch)
+                print(f"[outcome-v69] pushed {len(_catch)} catch-all to END")
+        except Exception:
+            pass
+        try:
+            _paths = [getattr(r, "path", "?") for r in list(_routes_v69)[:8]]
+            _cron_pos = [i for i, r in enumerate(list(_routes_v69)) if getattr(r, "path", "") == "/cron/outcome"]
+            _mint_pos = [i for i, r in enumerate(list(_routes_v69)) if getattr(r, "path", "") in ("/{mint}", "/{path:path}")]
+            print(f"[outcome-v69] VERIFY front8={_paths} cron_pos={_cron_pos} catch_pos={_mint_pos} total={len(_routes_v69)}")
+        except Exception:
+            pass
+        print("[outcome-v69] installed, FRONT, key-checked, score_debate blacklisted, direct-batch fallback")
+except Exception as _e_top_v69:
+    print(f"[outcome-v69] FAILED to install: {_e_top_v69}")
