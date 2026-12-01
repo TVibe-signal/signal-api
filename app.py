@@ -2240,6 +2240,6 @@ try:
         print("[outcome-v68] installed, FRONT position, key-checked, sync mode")
 except Exception as _e_top_v68:
     print(f"[outcome-v68] FAILED to install (fail-open): {_e_top_v68}")
-           except Exception as _e_top_v68:
+except Exception as _e_top_v68:
     print(f"[outcome-v68] FAILED to install (fail-open): {_e_top_v68}")   
 
