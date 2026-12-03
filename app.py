@@ -2908,7 +2908,7 @@ try:
 except Exception as _e_top_v70:
     print(f"[outcome-v70] FAILED to install: {_e_top_v70}")
 try:
-    import outcome_v71
-    outcome_v71.install(app, globals())
-except Exception as _e71:
-    print(f"[outcome-v71] NOT installed: {_e71}")
+    import outcome_v72
+    outcome_v72.install(app, globals())
+except Exception as _e72:
+    print(f"[outcome-v72] NOT installed: {_e72}")
