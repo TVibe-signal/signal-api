@@ -2912,3 +2912,10 @@ try:
     outcome_v74.install(app, globals())
 except Exception as _e74:
     print(f"[outcome-v74] NOT installed: {_e74}")
+# V75 - Stats total + Rug Predict
+try:
+    import outcome_v75 as _v75
+    _v75.install(app, globals())
+    print("[v75] installed")
+except Exception as e:
+    print(f"[v75] skip: {e}")
