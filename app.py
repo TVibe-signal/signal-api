@@ -2931,3 +2931,16 @@ try:
     print("[v77] installed")
 except Exception as e:
     print(f"[v77] skip: {e}")
+try:
+    import outcome_v78 as _v78
+    _v78.install(app, globals())
+    print("[v78] installed")
+except Exception as e:
+    print(f"[v78] skip: {e}")
+
+try:
+    import outcome_v79 as _v79
+    _v79.install(app, globals())
+    print("[v79] installed")
+except Exception as e:
+    print(f"[v79] skip: {e}")
