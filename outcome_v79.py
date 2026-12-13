@@ -54,6 +54,57 @@ def _cache_set(key, data):
         _cache.pop(oldest, None)
     _cache[key] = {"ts": _now(), "data": data}
 
+def _get_helius_key():
+    # Support 3 forms: HELIUS_API_KEY, HELIUS_KEY, HELIUS_RPC_URL / SOLANA_RPC_URL
+    # RPC URL form: https://mainnet.helius-rpc.com/?api-key=abc123
+    key = (os.environ.get("HELIUS_API_KEY") or os.environ.get("HELIUS_KEY") or "").strip()
+    if key:
+        return key
+    # Check known names first
+    for env_name in ("HELIUS_RPC_URL", "SOLANA_RPC_URL", "HELIUS_RPC", "RPC_URL", "SOLANA_RPC"):
+        url = (os.environ.get(env_name) or "").strip()
+        k = _key_from_helius_url(url)
+        if k:
+            return k
+    # Fallback: scan ALL env vars for any helius URL (in case name is different)
+    for env_name, url in list(os.environ.items()):
+        if not isinstance(url, str):
+            continue
+        if "helius" not in url.lower():
+            continue
+        k = _key_from_helius_url(url)
+        if k:
+            return k
+    return ""
+
+def _key_from_helius_url(url):
+    if not url or not isinstance(url, str):
+        return ""
+    url = url.strip().strip('"').strip("'")
+    if not url:
+        return ""
+    try:
+        from urllib.parse import urlparse, parse_qs
+        qs = parse_qs(urlparse(url).query)
+        if "api-key" in qs and qs["api-key"]:
+            return qs["api-key"][0].strip()
+        if "api_key" in qs and qs["api_key"]:
+            return qs["api_key"][0].strip()
+    except Exception:
+        pass
+    if "api-key=" in url:
+        return url.split("api-key=")[-1].split("&")[0].split()[0].strip().strip('"').strip("'")
+    # Helius path form: https://mainnet.helius-rpc.com/<KEY>
+    if "helius-rpc.com/" in url:
+        tail = url.split("helius-rpc.com/")[-1].split("?")[0].split("/")[0].strip()
+        if len(tail) > 20:
+            return tail
+    if "helius.xyz/" in url:
+        tail = url.split("helius.xyz/")[-1].split("?")[0].split("/")[0].strip()
+        if len(tail) > 20:
+            return tail
+    return ""
+
 def _is_stable(token, mint):
     if str(token or "").upper() in STABLECOINS: return True
     if str(mint or "") in STABLE_MINTS: return True
@@ -114,7 +165,7 @@ def _fetch_birdeye(mint):
         return {"source": "birdeye", "status": "unknown", "reason": f"failed:{str(e)[:80]}"}
 
 def _fetch_helius(mint):
-    key = os.environ.get("HELIUS_API_KEY") or os.environ.get("HELIUS_KEY") or ""
+    key = _get_helius_key()
     if not key:
         return {"source": "helius", "status": "unknown", "reason": "missing_HELIUS_API_KEY"}
     try:
@@ -192,7 +243,7 @@ def install(app, g=None):
     async def _health(request: Request):
         keys = {
             "birdeye": bool(os.environ.get("BIRDEYE_API_KEY")),
-            "helius": bool(os.environ.get("HELIUS_API_KEY") or os.environ.get("HELIUS_KEY")),
+            "helius": bool(_get_helius_key()),
             "quicknode": bool(os.environ.get("QUICKNODE_RPC_URL")),
             "exa": bool(os.environ.get("EXA_API_KEY")),
         }
