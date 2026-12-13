@@ -2963,3 +2963,9 @@ try:
     print("[v82] installed")
 except Exception as e:
     print(f"[v82] skip: {e}")
+try:
+    import outcome_v83 as _v83
+    _v83.install(app, globals())
+    print("[v83] installed")
+except Exception as e:
+    print(f"[v83] skip: {e}")
