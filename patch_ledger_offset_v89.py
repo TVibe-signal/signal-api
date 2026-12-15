@@ -26,7 +26,7 @@ Deploy, open /v89-health and test:
 """
 import json, os, urllib.request
 
-VERSION = "V89"
+VERSION = "V89.1"
 
 def _up_conf(g):
     url = ""
@@ -139,15 +139,15 @@ def install(app, g=None):
             return JSONResponse({"error": {"code": "UPSTASH", "message": f"upstash failed: {e}", "retryable": True}}, status_code=500)
         if llen == 0:
             return JSONResponse({"enabled": True, "head": head, "total_kept": 0, "returned": 0, "offset": offset, "limit": limit, "newest_first": True, "entries": [], "n": 0, "items": [], "version": VERSION})
-        # Newest-first pagination via LRANGE from the end
-        # newest index = llen-1, oldest = 0
-        # offset 0, limit 100 -> indices [llen-100, llen-1] reversed
-        end_idx = llen - 1 - offset
-        start_idx = end_idx - limit + 1
-        if end_idx < 0:
+        # FIX V89.1: Ledger is LPUSH (index 0 = newest), NOT RPUSH.
+        # Proof: offset=0 first ts 179129... (old, has outcome), offset=100 first ts 179164... (newer, no outcome)
+        # So offset 0 must be LRANGE 0-99, offset 100 = 100-199, keep order as-is, NO reverse.
+        start_idx = offset
+        end_idx = offset + limit - 1
+        if start_idx >= llen:
             return JSONResponse({"enabled": True, "head": head, "total_kept": llen, "returned": 0, "offset": offset, "limit": limit, "newest_first": True, "entries": [], "n": 0, "items": [], "version": VERSION})
-        if start_idx < 0:
-            start_idx = 0
+        if end_idx >= llen:
+            end_idx = llen - 1
         try:
             raws = _up_call(base, tok, f"/lrange/ledger/{start_idx}/{end_idx}") or []
         except Exception as e:
@@ -157,8 +157,7 @@ def install(app, g=None):
             e = _parse(raw)
             if e and _is_verdict_entry(e):
                 entries.append(e)
-        # raws are oldest->newest in this slice, reverse to newest_first
-        entries = list(reversed(entries))
+        # raws already newest_first (LPUSH), keep order, do NOT reverse
         return JSONResponse({
             "enabled": True,
             "head": head,
@@ -185,7 +184,7 @@ def install(app, g=None):
                 checks["ledger_offset"] = "fixed_v89"
             except Exception as e:
                 checks["ledger_len"] = f"fail:{str(e)[:80]}"
-        return JSONResponse({"status": "ok", "version": VERSION, "checks": checks, "v89": True, "fix": "ledger offset pagination, limit max 100"})
+        return JSONResponse({"status": "ok", "version": VERSION, "checks": checks, "v89": True, "fix": "ledger offset pagination FIXED LPUSH, limit max 100"})
 
     n_before = len(routes)
     inner.add_api_route("/ledger", _ledger_v89, methods=["GET"], include_in_schema=False)
