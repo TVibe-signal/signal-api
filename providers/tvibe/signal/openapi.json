@@ -3,7 +3,7 @@
   "info": {
     "title": "TVibe Signal",
     "version": "3.0.24",
-    "description": "Free Solana mint risk gate for agents. Not financial advice."
+    "description": "Free Solana mint risk gate for agents. Not financial advice. Stablecoin is NOT SCORED: verdict=stablecoin, grade=STABLE, risk_score=null."
   },
   "servers": [
     {
@@ -27,7 +27,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -61,7 +61,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Risk gate result",
+            "description": "Risk gate result. Stablecoin: verdict=stablecoin, grade=STABLE, risk_score=null (NOT SCORED).",
             "content": {
               "application/json": {
                 "schema": {
@@ -74,6 +74,36 @@
                         "review",
                         "skip"
                       ]
+                    },
+                    "verdict": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "caution",
+                        "avoid",
+                        "stablecoin"
+                      ],
+                      "description": "stablecoin = stablecoin, NOT SCORED"
+                    },
+                    "grade": {
+                      "type": "string",
+                      "enum": [
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "E",
+                        "F",
+                        "STABLE"
+                      ],
+                      "description": "STABLE only for stablecoin. Stablecoin is NOT SCORED."
+                    },
+                    "risk_score": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "null for stablecoin, because stablecoin is NOT SCORED. Otherwise 0-100."
                     },
                     "filter": {
                       "type": "object",
@@ -110,7 +140,7 @@
             "description": "Rate limited, honor Retry-After"
           },
           "503": {
-            "description": "Upstream unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -131,7 +161,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -152,7 +182,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -173,7 +203,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -194,7 +224,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -215,7 +245,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
@@ -237,7 +267,7 @@
             }
           },
           "503": {
-            "description": "Service temporarily unavailable, honor Retry-After"
+            "description": "Service unavailable"
           }
         }
       }
