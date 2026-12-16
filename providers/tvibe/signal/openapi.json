@@ -610,4 +610,210 @@
                       ],
                       "description": "stablecoin_not_scored for stablecoin."
                     },
-                    "m
+                    "mint": {
+                      "type": "string"
+                    },
+                    "unknowns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "vc_backing": {
+                      "type": "object",
+                      "description": "Info-only, does NOT change grade or risk_score.",
+                      "properties": {
+                        "backed": {
+                          "type": "boolean"
+                        },
+                        "fund": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Known Tier-1 backing fund if present, else null"
+                        },
+                        "score_impact": {
+                          "type": "string",
+                          "enum": [
+                            "none"
+                          ],
+                          "description": "Always none, info-only."
+                        }
+                      }
+                    },
+                    "unlock_vesting": {
+                      "type": "object",
+                      "description": "Info-only, does NOT change grade or risk_score.",
+                      "properties": {
+                        "level": {
+                          "type": "string",
+                          "enum": [
+                            "low",
+                            "medium",
+                            "high",
+                            "unknown"
+                          ]
+                        },
+                        "circulating_ratio": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Circulating ratio from Birdeye supply, null if unknown. Never None%."
+                        },
+                        "score_impact": {
+                          "type": "string",
+                          "enum": [
+                            "none"
+                          ],
+                          "description": "Always none, info-only."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid mint"
+          },
+          "429": {
+            "description": "Rate limited, honor Retry-After"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    },
+    "/stats": {
+      "get": {
+        "summary": "Public track record",
+        "operationId": "stats",
+        "responses": {
+          "200": {
+            "description": "Measured outcomes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    },
+    "/skill.json": {
+      "get": {
+        "summary": "Skill metadata",
+        "operationId": "skill",
+        "responses": {
+          "200": {
+            "description": "Skill metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    },
+    "/ops/fair-use": {
+      "get": {
+        "summary": "Fair use policy",
+        "operationId": "fair_use",
+        "responses": {
+          "200": {
+            "description": "Fair use policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    },
+    "/agent/playbook": {
+      "get": {
+        "summary": "Agent playbook",
+        "operationId": "playbook",
+        "responses": {
+          "200": {
+            "description": "Agent workflow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    },
+    "/llms.txt": {
+      "get": {
+        "summary": "Machine docs",
+        "operationId": "llms",
+        "responses": {
+          "200": {
+            "description": "Machine-readable docs",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "get": {
+        "summary": "MCP",
+        "operationId": "mcp",
+        "description": "MCP endpoint for agent clients. Listed in PAY.md, now present in the spec.",
+        "responses": {
+          "200": {
+            "description": "MCP response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        }
+      }
+    }
+  }
+}
