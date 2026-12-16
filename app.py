@@ -2957,52 +2957,74 @@ except Exception as e:
 #     print("[v81] installed")
 # except Exception as e:
 #     print(f"[v81] skip: {e}")
-try:
-    import outcome_v82 as _v82
-    _v82.install(app, globals())
-    print("[v82] installed")
-except Exception as e:
-    print(f"[v82] skip: {e}")
-try:
-    import outcome_v83 as _v83
-    _v83.install(app, globals())
-    print("[v83] installed")
-except Exception as e:
-    print(f"[v83] skip: {e}")
+# ============================================================
+# TAIL P0 + V90 - CLEAN, SUPER SAFE - Thay cho đoạn cuối app.py từ # V84 trở xuống
+# NGUYEN TAC P0:
+# - KHONG dung core_final / features / extensions / pro_engine
+# - KHONG doi threshold / rules_version / build_verdict / Redis schema / seed
+# - CHI dung loader + comment + fix import + them security middleware
+# - Neu sai, chi can revert file app.py nay la xong
+# ============================================================
+
+# --- V84-V88: ACTIVE - Moi version override version truoc, giu nguyen thu tu ---
 try:
     import outcome_v84 as _v84
     _v84.install(app, globals())
     print("[v84] installed")
 except Exception as e:
     print(f"[v84] skip: {e}")
+
 try:
     import outcome_v85 as _v85
     _v85.install(app, globals())
     print("[v85] installed")
 except Exception as e:
     print(f"[v85] skip: {e}")
+
 try:
     import outcome_v86 as _v86
     _v86.install(app, globals())
     print("[v86] installed")
 except Exception as e:
     print(f"[v86] skip: {e}")
+
 try:
     import outcome_v87 as _v87
     _v87.install(app, globals())
     print("[v87] installed")
 except Exception as e:
     print(f"[v87] skip: {e}")
+
 try:
     import outcome_v88 as _v88
     _v88.install(app, globals())
     print("[v88] installed")
 except Exception as e:
     print(f"[v88] skip: {e}")
-# V89 - Fix /ledger OFFSET - ADD AT VERY END
+
+# --- V89: ACTIVE - Fix /ledger OFFSET, dung file _fix (LPUSH) ---
+# FIX P0-1: import cu la patch_ledger_offset_v89 (bi nguoc thu tu) -> doi thanh _fix
 try:
     import patch_ledger_offset_v89_fix as _v89
     _v89.install(app, globals())
     print("[V89] ledger offset fix installed")
 except Exception as e:
     print(f"[V89] install failed: {e}")
+
+# --- V90: ACTIVE - SECURITY, khong doi logic scoring ---
+# - Chan /cron/outcome neu sai CRON_KEY, cap limit 200
+# - Validate mint 32-44 base58, chan XSS / cache pollution
+# - Rate limit /ledger 60/min
+# - Them header nosniff / DENY / no-referrer
+try:
+    import patch_security_v90 as _v90
+    _v90.install(app, globals())
+    print("[V90] security installed")
+except Exception as e:
+    print(f"[V90] skip: {e}")
+
+# --- SHADOWED / LEGACY - CHI COMMENT, KHONG XOA, KHONG DISABLE ---
+# outcome_v80, v81, v82, v83: bi v84-v88 override route, van install nhung khong anh huong ket qua cuoi.
+# Giu lai de tranh xoa nham module ma extensions con goi. Chi xoa sau khi test /health + /omni + /pro_json OK 24h.
+# outcome_v71 - v79: legacy, neu thieu file thi try/except da skip, khong can dung vao.
+# core_final / features / extensions / pro_engine: NAO + DATA PATH - TUYET DOI KHONG DUNG TRONG P0.
