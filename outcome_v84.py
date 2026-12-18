@@ -2,7 +2,9 @@
 """V83 injected VC+Unlock right before Back home text."""
 """Back home sits inside a black circular footer, so inject got trapped inside it."""
 """V84: call V83 /pro, extract bad inject, re-insert before Not financial advice with white card style."""
-import re
+"""Fix 2026-12-18: signature-aware _call, V83 is off so this calls the original"""
+"""pro endpoint directly; it takes mint, not (request, mint)."""
+import inspect, re
 VERSION = "V84"
 def install(app, g=None):
     from fastapi import Request
@@ -44,14 +46,27 @@ def install(app, g=None):
         if ep is None:
             return None
         try:
-            return ep(req, mint)
-        except TypeError:
-            try:
-                return ep(req)
-            except Exception:
-                return {"_err": "call fail"}
+            params = inspect.signature(ep).parameters
+        except Exception:
+            params = {}
+        kwargs = {}
+        if "mint" in params:
+            kwargs["mint"] = mint
+        if "request" in params:
+            kwargs["request"] = req
+        if "req" in params:
+            kwargs["req"] = req
+        if "token" in params:
+            kwargs["token"] = ""
+        try:
+            if kwargs:
+                return ep(**kwargs)
+            if len(params) == 0:
+                return ep()
+            return ep(req)
         except Exception as e:
-            return {"_err": str(e)[:120]}
+            print("[v84] old endpoint error: " + type(e).__name__ + ": " + str(e)[:160])
+            return {"_err": type(e).__name__ + ": " + str(e)[:120]}
     async def _aw(v):
         if asyncio.iscoroutine(v):
             return await v
