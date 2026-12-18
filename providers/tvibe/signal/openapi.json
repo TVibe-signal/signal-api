@@ -610,7 +610,7 @@
                       ],
                       "description": "stablecoin_not_scored for stablecoin."
                     },
-                    "mint": {
+                    "m"mint": {
                       "type": "string"
                     },
                     "unknowns": {
