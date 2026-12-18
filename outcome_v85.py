@@ -7,7 +7,9 @@
 """- Birdeye / Helius / Quicknode / Exa via V79 PRO (paid/optional)"""
 """- VC Backing + Unlock via V83 (info-only)"""
 """Rule: missing = unknown / null, never invented. score_impact = none for all V85 fields."""
-import json, time, urllib.request, urllib.parse, urllib.error
+"""Fix 2026-12-18: signature-aware _call. V80-V83 wrappers are off, so V85 now"""
+"""calls the original pro endpoint directly; it takes mint, not request."""
+import inspect, json, time, urllib.request, urllib.parse, urllib.error
 VERSION = "V85"
 TTL = 15
 _cache = {}
@@ -208,14 +210,27 @@ def install(app, g=None):
         if ep is None:
             return None
         try:
+            params = inspect.signature(ep).parameters
+        except Exception:
+            params = {}
+        kwargs = {}
+        if "mint" in params:
+            kwargs["mint"] = mint
+        if "request" in params:
+            kwargs["request"] = req
+        if "req" in params:
+            kwargs["req"] = req
+        if "token" in params:
+            kwargs["token"] = ""
+        try:
+            if kwargs:
+                return ep(**kwargs)
+            if len(params) == 0:
+                return ep()
             return ep(req)
-        except TypeError:
-            try:
-                return ep(req, mint)
-            except Exception as e:
-                return {"_err": str(e)[:120]}
         except Exception as e:
-            return {"_err": str(e)[:120]}
+            print("[v85] old endpoint error: " + type(e).__name__ + ": " + str(e)[:160])
+            return {"_err": type(e).__name__ + ": " + str(e)[:120]}
     def _tojson(resp):
         try:
             body = getattr(resp, "body", None)
