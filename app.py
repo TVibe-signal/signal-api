@@ -3028,3 +3028,8 @@ except Exception as e:
 # Giu lai de tranh xoa nham module ma extensions con goi. Chi xoa sau khi test /health + /omni + /pro_json OK 24h.
 # outcome_v71 - v79: legacy, neu thieu file thi try/except da skip, khong can dung vao.
 # core_final / features / extensions / pro_engine: NAO + DATA PATH - TUYET DOI KHONG DUNG TRONG P0.
+try:
+    import outcome_v91
+    outcome_v91.install(app, globals())
+except Exception as e:
+    print("[v91] install failed", e)
