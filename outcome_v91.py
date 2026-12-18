@@ -1,0 +1,182 @@
+"""TVibe V91 - Stablecoin front guard for /pro_json and /check.
+
+Why:
+1. /check (v45) scored USDC as grade D / SELL / risk 56. The stablecoin
+   guard from V80 only covered /pro and /pro_json.
+2. /pro_json USDC returned {"error": "pro_json error"} with no verdict:
+   an inner wrapper threw, outer wrappers enriched the error payload
+   (dexscreener, holders) and returned it like a success.
+
+Fix, front override only, core engine untouched:
+- Trusted stablecoin mints (exact match, same 4 as V80/V81) return
+  grade STABLE / verdict stablecoin / risk_score null immediately,
+  without calling the old wrapper chain.
+- Every other mint delegates to the previous endpoint unchanged.
+- If the previous endpoint returns an error payload with no verdict,
+  propagate a real 503 instead of dressing the error up as success.
+"""
+import inspect
+import json
+
+VERSION = "V91"
+
+TRUSTED_STABLE_MINTS = {
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": ("USDC", "Circle"),
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": ("USDT", "Tether"),
+    "2b1kV6DkPAnxd5ixFnxCpjxmKwqjjaYmCZfHsFu24": ("PYUSD", "PayPal"),
+    "USDSwr9ApdHk5bvJKMjzff41FfuX8bS9oKxAGwLxN": ("USDS", "Sky"),
+}
+
+
+def _stable_payload(mint):
+    symbol, issuer = TRUSTED_STABLE_MINTS[mint]
+    return {
+        "mint": mint,
+        "symbol": symbol,
+        "issuer": issuer,
+        "is_stablecoin": True,
+        "stablecoin": True,
+        "grade": "STABLE",
+        "label": "STABLE",
+        "verdict": "stablecoin",
+        "decision": "stablecoin_not_scored",
+        "action": "not_scored",
+        "risk_score": None,
+        "hard_fail": False,
+        "fatal_errors": [],
+        "flags": [],
+        "confidence": "high",
+        "why": "Stablecoin issued by " + issuer + ". Not scored: mint/freeze by issuer is by design, not a rug signal.",
+        "risk_note": "Not scored. Stablecoins are not meme trades.",
+        "status": "ok",
+        "valid_for_s": 60,
+        "version": VERSION,
+        "v91": True,
+        "nfa": True,
+    }
+
+
+def install(app, g=None):
+    import asyncio
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    cur = app
+    for _ in range(10):
+        nxt = None
+        for attr in ("inner", "app", "_app", "wrapped", "_inner"):
+            try:
+                c = getattr(cur, attr, None)
+            except Exception:
+                c = None
+            if c is not None and c is not cur and hasattr(c, "router"):
+                nxt = c
+                break
+        if nxt is None:
+            break
+        cur = nxt
+    inner = cur
+    routes = getattr(getattr(inner, "router", inner), "routes", None)
+    if routes is None:
+        print("[v91] no routes")
+        return False
+
+    def _find(path):
+        for r in list(routes):
+            if getattr(r, "path", "") == path:
+                ep = getattr(r, "endpoint", None)
+                if ep is not None:
+                    return ep
+        return None
+
+    old_json = _find("/pro_json")
+    old_check = _find("/check")
+    print("[v91] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") != "/v91-health"]
+
+    async def _aw(v):
+        if asyncio.iscoroutine(v):
+            return await v
+        return v
+
+    def _call(ep, req, mint):
+        if ep is None:
+            return {"_err": "endpoint not found"}
+        try:
+            try:
+                n = len(inspect.signature(ep).parameters)
+            except Exception:
+                n = 1
+            if n >= 2:
+                return ep(req, mint)
+            return ep(req)
+        except Exception as e:
+            return {"_err": type(e).__name__ + ": " + str(e)[:160]}
+
+    def _body_json(resp):
+        try:
+            body = getattr(resp, "body", None)
+            if body is None:
+                return None
+            txt = body.decode(errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+            data = json.loads(txt)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    async def _delegate(ep, request, mint, route_name):
+        raw = _call(ep, request, mint)
+        raw = await _aw(raw)
+        if isinstance(raw, dict) and "_err" in raw:
+            print("[v91] " + route_name + " upstream error: " + str(raw.get("_err")))
+            return JSONResponse(
+                {"error": "upstream_error", "route": route_name, "retryable": True, "version": VERSION, "v91": True},
+                status_code=503,
+            )
+        data = _body_json(raw)
+        if data is not None and data.get("error") and not data.get("verdict") and not data.get("grade"):
+            print("[v91] " + route_name + " error payload: " + str(data.get("error"))[:160])
+            return JSONResponse(
+                {"error": str(data.get("error")), "route": route_name, "retryable": True, "version": VERSION, "v91": True},
+                status_code=503,
+            )
+        return raw
+
+    def _mint_of(request):
+        qp = dict(getattr(request, "query_params", {}) or {})
+        return (qp.get("mint") or "").strip()
+
+    async def _health(request: Request):
+        return JSONResponse({"status": "ok", "version": VERSION, "v91": True,
+                             "fixes": ["stablecoin_front_guard_pro_json", "stablecoin_front_guard_check", "error_propagation"]})
+
+    async def _json_new(request: Request):
+        m = _mint_of(request)
+        if not m:
+            return JSONResponse({"error": "need mint"}, status_code=400)
+        if m in TRUSTED_STABLE_MINTS:
+            return JSONResponse(_stable_payload(m))
+        return await _delegate(old_json, request, m, "/pro_json")
+
+    async def _check_new(request: Request):
+        m = _mint_of(request)
+        if not m:
+            return JSONResponse({"error": "need mint"}, status_code=400)
+        if m in TRUSTED_STABLE_MINTS:
+            return JSONResponse(_stable_payload(m))
+        return await _delegate(old_check, request, m, "/check")
+
+    n0 = len(routes)
+    inner.add_api_route("/v91-health", _health, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/pro_json", _json_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/check", _check_new, methods=["GET"], include_in_schema=False)
+    added = len(routes) - n0
+    new = routes[-added:]
+    del routes[-added:]
+    routes[0:0] = new
+    print("[v91] installed " + str(added) + " routes STABLECOIN-FRONT-GUARD")
+    return True
+
+
+__all__ = ["install", "VERSION", "TRUSTED_STABLE_MINTS"]
