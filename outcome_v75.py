@@ -1,4 +1,6 @@
 """TVibe V75 - Fix /stats hien 0 + Rug Predict tu Phase 2
+V75.1 2026-12-20: stats-total adds by_verdict_outcome + by_risk_bucket.
+Read-only breakdown of measured outcomes. No grade change, old fields kept.
 V74 bi: /stats chi dem 50 moi nhat -> luon pending 50, resolved 0, du cron da lam 1515.
 V75 them:
  - /stats-total : dem TOAN BO ledger, tra ve total, resolved, rug, ok that
@@ -109,6 +111,25 @@ def install(app, g=None):
             return JSONResponse({"error":f"upstash failed: {e}","v75":True}, status_code=500)
         total=0; resolved=0; rug=0; ok=0; pending=0
         by_verdict={}
+        def _blank():
+            return {"total":0,"resolved":0,"pending":0,"rug":0,"ok":0,"other":0}
+        def _finish(d):
+            r=d["resolved"]
+            d["rug_rate"]=round(d["rug"]/r,4) if r else None
+            d["ok_rate"]=round(d["ok"]/r,4) if r else None
+            return d
+        def _bucket(e):
+            try:
+                s=float(e.get("risk_score"))
+            except Exception:
+                return "unknown"
+            if s<20: return "0_19"
+            if s<40: return "20_39"
+            if s<60: return "40_59"
+            if s<80: return "60_79"
+            return "80_100"
+        by_verdict_outcome={}
+        by_risk_bucket={k:_blank() for k in ("0_19","20_39","40_59","60_79","80_100","unknown")}
         for raw in raws:
             e=_parse(raw)
             if not e: continue
@@ -119,13 +140,30 @@ def install(app, g=None):
             total+=1
             by_verdict[v]=by_verdict.get(v,0)+1
             o=str(e.get("outcome") or e.get("outcome_24h") or "").lower()
-            if o:
-                resolved+=1
-                if o in ("abandoned","price_decay","liquidity_and_price","liquidity_pulled","rug","rugged"): rug+=1
-                elif o=="ok": ok+=1
+            if o in ("abandoned","price_decay","liquidity_and_price","liquidity_pulled","rug","rugged"):
+                cls="rug"
+            elif o=="ok":
+                cls="ok"
+            elif o:
+                cls="other"
             else:
+                cls="pending"
+            if cls=="pending":
                 pending+=1
-        return JSONResponse({"total":total,"resolved":resolved,"pending":pending,"rug":rug,"ok":ok,"by_verdict":by_verdict,"ledger_len":llen,"note":"V75 counts WHOLE ledger, not just last 50. This is the real Track Record.","v75":True})
+            else:
+                resolved+=1
+                if cls=="rug": rug+=1
+                elif cls=="ok": ok+=1
+            for d in (by_verdict_outcome.setdefault(v,_blank()), by_risk_bucket[_bucket(e)]):
+                d["total"]+=1
+                if cls=="pending":
+                    d["pending"]+=1
+                else:
+                    d["resolved"]+=1
+                    d[cls]+=1
+        for d in list(by_verdict_outcome.values())+list(by_risk_bucket.values()):
+            _finish(d)
+        return JSONResponse({"total":total,"resolved":resolved,"pending":pending,"rug":rug,"ok":ok,"by_verdict":by_verdict,"by_verdict_outcome":by_verdict_outcome,"by_risk_bucket":by_risk_bucket,"breakdown_note":"rug_rate and ok_rate use resolved entries only. other = resolved outcome outside rug/ok sets.","ledger_len":llen,"note":"V75 counts WHOLE ledger, not just last 50. This is the real Track Record.","v75":True,"version":"V75.1"})
     async def _rug_predict(request: Request):
         qp = dict(getattr(request, "query_params", {}) or {})
         mint = (qp.get("mint") or qp.get("token") or "").strip()
