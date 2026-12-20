@@ -1,6 +1,10 @@
-"""TVibe V91.1 - Stablecoin front guard + measured calibration label.
-V91.1 2026-12-20: adds measured_calibration to /omni, /pro_json, /check
-JSON results. Additive only: verdict, action, grade, risk_score unchanged.
+"""TVibe V91.2 - Stablecoin front guard + measured calibration label.
+V91.2 2026-12-20: calibration label on /omni only. Ledger risk_score
+matches the omni scale (SixM ledger 6, omni 8) while /check and
+/pro_json share a different engine scale (SixM 49), so the measured
+bands must not be attached to check/pro_json scores.
+V91.1 added the label to all three; V91.2 narrows it to omni.
+Additive only: verdict, action, grade, risk_score unchanged.
 Snapshot basis: 5,237 resolved checks from /stats-total on 2026-12-20.
 
 Why:
@@ -21,7 +25,7 @@ Fix, front override only, core engine untouched:
 import inspect
 import json
 
-VERSION = "V91.1"
+VERSION = "V91.2"
 
 # Measured snapshot 2026-12-20, /stats-total, 5,237 resolved checks.
 # bad outcome = rug + abandoned + price_decay + liquidity pulled sets.
@@ -88,7 +92,7 @@ def _enrich_payload(data, depth=0):
 class _CalibrationMiddleware:
     """Pure ASGI: buffers small JSON replies on check routes, adds label."""
 
-    _PATHS = ("/omni", "/pro_json", "/check")
+    _PATHS = ("/omni",)
 
     def __init__(self, app):
         self.app = app
@@ -251,11 +255,6 @@ def install(app, g=None):
                 {"error": str(data.get("error")), "route": route_name, "retryable": True, "version": VERSION, "v91": True},
                 status_code=503,
             )
-        if isinstance(raw, dict):
-            _enrich_payload(raw)
-            return raw
-        if data is not None and _enrich_payload(data):
-            return JSONResponse(data, status_code=getattr(raw, "status_code", 200))
         return raw
 
     def _mint_of(request):
@@ -264,7 +263,7 @@ def install(app, g=None):
 
     async def _health(request: Request):
         return JSONResponse({"status": "ok", "version": VERSION, "v91": True,
-                             "fixes": ["stablecoin_front_guard_pro_json", "stablecoin_front_guard_check", "error_propagation", "measured_calibration_label"]})
+                             "fixes": ["stablecoin_front_guard_pro_json", "stablecoin_front_guard_check", "error_propagation", "measured_calibration_omni_only"]})
 
     async def _json_new(request: Request):
         m = _mint_of(request)
@@ -292,9 +291,9 @@ def install(app, g=None):
     routes[0:0] = new
     try:
         inner.add_middleware(_CalibrationMiddleware)
-        print("[v91] calibration middleware installed for /omni /pro_json /check")
+        print("[v91] calibration middleware installed for /omni only")
     except Exception as e:
-        print("[v91] calibration middleware failed, delegate label still on: " + str(e)[:160])
+        print("[v91] calibration middleware failed: " + str(e)[:160])
     print("[v91] installed " + str(added) + " routes STABLECOIN-FRONT-GUARD + CALIBRATION")
     return True
 
