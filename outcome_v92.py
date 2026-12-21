@@ -1,4 +1,4 @@
-# TVibe V92.2 - Plain-English result layer + ASGI intercept. Build 2026-12-21b.
+# TVibe V92.3 - Plain-English result layer + ASGI intercept. Build 2026-12-21b.
 # Rename this file to outcome_v92.py on GitHub.
 # Install AFTER outcome_v91:
 #     import outcome_v92
@@ -8,7 +8,7 @@ import inspect
 import json
 from datetime import datetime, timezone
 
-VERSION = "V92.2"
+VERSION = "V92.3"
 
 
 def _num(v):
@@ -51,13 +51,27 @@ def _pct(v):
     return "Unknown" if n is None else format(n, ".2f").rstrip("0").rstrip(".") + "%"
 
 
+def _ratio_text(v):
+    n = _num(v)
+    if n is None:
+        return "Unknown"
+    if n < 10:
+        return format(n, ".1f").rstrip("0").rstrip(".")
+    return format(n, ".0f")
+
+
 def _age(v):
     n = _num(v)
     if n is None:
         return "Unknown"
     if n < 48:
         return format(n, ".1f").rstrip("0").rstrip(".") + "h"
-    return format(n / 24, ".1f").rstrip("0").rstrip(".") + "d"
+    days = n / 24
+    if days >= 730:
+        return format(days / 365, ".1f").rstrip("0").rstrip(".") + "y"
+    if days >= 90:
+        return format(days, ".0f") + "d"
+    return format(days, ".1f").rstrip("0").rstrip(".") + "d"
 
 
 def _status_from_points(points):
@@ -186,11 +200,11 @@ def _check_rows(data):
     age = _num(data.get("age_h"))
     ratio = (vol / liq) if (vol is not None and liq not in (None, 0)) else None
     if age is None:
-        market_plain = "Liquidity " + _money(liq) + ", volume " + _money(vol) + ". Age data is unavailable."
+        market_plain = "Checked-pair liquidity " + _money(liq) + ", checked-pair volume " + _money(vol) + ". Age data is unavailable."
     else:
-        market_plain = "Age " + _age(age) + ", liquidity " + _money(liq) + ", volume " + _money(vol) + "."
+        market_plain = "Age " + _age(age) + ", checked-pair liquidity " + _money(liq) + ", checked-pair volume " + _money(vol) + "."
     if ratio is not None:
-        market_plain += " Volume is " + format(ratio, ".0f") + "x liquidity."
+        market_plain += " Checked-pair volume is " + _ratio_text(ratio) + "x checked-pair liquidity."
     if age is not None and age < 3:
         market_plain += " Very new tokens can change or vanish fast."
 
@@ -307,15 +321,18 @@ def _reasons(data, rows, holder):
     if age is not None and age < 3:
         out.append("Only " + _age(age) + " old, so there is almost no track record.")
     if liq is not None and liq < 25000:
-        out.append("Liquidity is only " + _money(liq) + ", so exits can move price hard.")
+        out.append("Checked-pair liquidity is only " + _money(liq) + ", so exits can move price hard.")
     if ratio is not None and ratio >= 10:
-        out.append("Volume is " + format(ratio, ".0f") + "x liquidity, which can mean wash trading or extreme churn.")
+        out.append("Checked-pair volume is " + _ratio_text(ratio) + "x checked-pair liquidity, which can mean wash trading or extreme churn.")
     if holder.get("conflict"):
         out.append("Holder sources conflict, so whale risk is unknown, not zero.")
     if "lp_unverified_dex" in flags or "lp_unverified" in flags:
         out.append("Liquidity lock is unverified, so assume it can be pulled.")
     if "dev_unknown" in flags:
         out.append("Creator is unknown, so creator holdings cannot be checked.")
+    wallet_top1 = _num(holder.get("wallet_top1_pct"))
+    if wallet_top1 is not None and wallet_top1 >= 10:
+        out.append("Largest wallet holds " + _pct(wallet_top1) + ", so one seller can move price.")
     if "honeypot" in flags:
         out.append("Sellability risk was flagged.")
     if "mint_authority" in flags:
@@ -435,9 +452,14 @@ def _outside_plain(data):
     rug = _d(data.get("rugcheck"))
     dex = _d(data.get("dexscreener"))
     if rug.get("status") == "ok":
+        score = _num(rug.get("score"))
+        score_text = str(rug.get("score")) if score is None else format(score, ".10f").rstrip("0").rstrip(".")
+        risk_count = _num(rug.get("risk_count", 0))
+        risk_count_text = str(rug.get("risk_count", 0)) if risk_count is None else format(risk_count, ".10f").rstrip("0").rstrip(".")
+        risk_word = "risk" if risk_count == 1 else "risks"
         text = (
-            "RugCheck score " + str(rug.get("score")) +
-            " with " + str(rug.get("risk_count", 0)) + " listed risks. " +
+            "RugCheck score " + score_text +
+            " with " + risk_count_text + " listed " + risk_word + ". " +
             "That score uses different rules, so it can disagree with TVibe."
         )
         status = "Watch"
@@ -616,8 +638,8 @@ def _render(data, mint):
         _mint_line(mint, short_mint),
         '<div class="metrics">',
         _metric(risk_text, "Risk score"),
-        _metric(_money(data.get("liquidity_usd")), "Liquidity"),
-        _metric(_money(data.get("volume_24h")), "Volume, 24h window"),
+        _metric(_money(data.get("liquidity_usd")), "Pair liquidity"),
+        _metric(_money(data.get("volume_24h")), "Pair volume, 24h"),
         _metric(_age(data.get("age_h")), "Age"),
         "</div>",
         checked_line,
@@ -750,6 +772,7 @@ def install(app, g=None):
                 "stablecoin_short_page",
                 "authority_unknown_not_renounced",
                 "exit_tiny_quote_watch",
+                "display_accuracy_polish",
             ],
         })
 
