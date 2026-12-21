@@ -3033,3 +3033,8 @@ try:
     outcome_v91.install(app, globals())
 except Exception as e:
     print("[v91] install failed", e)
+try:
+    import outcome_v92
+    outcome_v92.install(app)
+except Exception as e:
+    print("[v92] install failed", e)
