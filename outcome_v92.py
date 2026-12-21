@@ -1,17 +1,8 @@
-"""TVibe V92.1 - Plain-English result layer.
-
-Goal: make every user-facing feature understandable in one pass.
-- /pro and /simple render one clean page from /pro_json data.
-- /pro_json and /check keep every old field and gain `plain_english`.
-- The scoring engine is untouched: verdict, grade, action and risk_score
-  are never changed here.
-- Holder data conflicts are shown as Unknown, never as whale risk 0.
-- Unknown is never green. VC / unlock / raw source cards move to details.
-
-Install AFTER outcome_v91 so the stablecoin front guard stays in front:
-    import outcome_v92
-    outcome_v92.install(app)
-"""
+# TVibe V92.1 - Plain-English result layer.
+# Rename this file to outcome_v92.py on GitHub.
+# Install AFTER outcome_v91:
+#     import outcome_v92
+#     outcome_v92.install(app)
 import html
 import inspect
 import json
@@ -149,7 +140,6 @@ def _headline(data):
     verdict = str(data.get("verdict") or "").lower()
     action = str(data.get("action") or "").lower()
     label = str(data.get("label") or "").upper()
-    grade = str(data.get("grade") or "").upper()
     risk = _num(data.get("risk_score"))
     status = str(data.get("status") or "").lower()
     if _is_stable(data):
@@ -209,7 +199,10 @@ def _check_rows(data):
     lp_points = _num(breakdown.get("lp"))
     if lp_status_raw in ("locked", "burned", "verified"):
         lp_status = "OK"
-        lp_plain = "Liquidity lock is verified" + ((" at " + _pct(lp.get("pct_locked"))) if _num(lp.get("pct_locked")) is not None else "") + "."
+        lp_plain = "Liquidity lock is verified"
+        if _num(lp.get("pct_locked")) is not None:
+            lp_plain += " at " + _pct(lp.get("pct_locked"))
+        lp_plain += "."
     elif lp_status_raw in ("unlocked", "not_locked"):
         lp_status = "Danger"
         lp_plain = "Liquidity is not locked. It can be pulled."
@@ -333,7 +326,6 @@ def _reasons(data, rows, holder):
         why = str(data.get("why") or "").strip()
         if why:
             out.append(why)
-    # Keep order, remove duplicates, cap at four.
     clean = []
     for item in out:
         if item not in clean:
@@ -472,6 +464,61 @@ def _advanced_plain(data):
     return out
 
 
+_CSS = (
+    "*{box-sizing:border-box}"
+    "body{margin:0;background:#f6f1e7;color:#171717;font-family:system-ui,-apple-system,Segoe UI,sans-serif}"
+    "main{max-width:760px;margin:0 auto;padding:18px 14px 36px}"
+    ".brand{text-align:center;letter-spacing:.14em;font-size:12px;color:#6b6252;margin:4px 0 12px}"
+    ".card{background:#fffdf7;border:1px solid #eadfc8;border-radius:18px;padding:18px;margin:12px 0;box-shadow:0 2px 10px rgba(80,60,20,.05)}"
+    ".token{text-align:center;color:#6b6252;font-size:13px}"
+    ".hero{text-align:center}.hero h1{font-size:40px;line-height:1.05;margin:10px 0}"
+    ".hero.danger h1{color:#b42318}.hero.watch h1{color:#9a6700}.hero.ok h1{color:#067647}"
+    ".hero.unknown h1,.hero.stable h1{color:#344054}"
+    ".metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:16px}"
+    ".metric{background:#fbf3df;border-radius:12px;padding:10px 6px;text-align:center}"
+    ".metric b{display:block;font-size:16px}.metric span{font-size:11px;color:#6b6252}"
+    ".answers{display:grid;grid-template-columns:1fr 1fr;gap:10px}"
+    ".answer{background:#fff;border:1px solid #eadfc8;border-radius:14px;padding:13px}"
+    ".answer h2,.card>h2{font-size:18px;margin:0 0 8px}"
+    "p{line-height:1.5}.muted{color:#6b6252;font-size:13px}"
+    "ul{padding-left:20px;line-height:1.55}"
+    ".check{border-top:1px solid #eee2cb;padding:14px 0}.check:first-of-type{border-top:0}"
+    ".check-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}"
+    ".check h3{margin:0;font-size:17px}.question{margin:3px 0 0;color:#6b6252;font-size:13px}"
+    ".pill{border-radius:999px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap}"
+    ".pill.ok{background:#dcfae6;color:#067647}.pill.watch{background:#fef0c7;color:#93370d}"
+    ".pill.danger{background:#fee4e2;color:#b42318}.pill.unknown,.pill.unverified{background:#eaecf0;color:#344054}"
+    ".points{display:inline-block;margin-right:8px;color:#6b6252;font-size:12px}"
+    ".points.warn{color:#b42318;font-weight:700}"
+    "details{margin-top:12px}summary{cursor:pointer;font-weight:800;padding:8px 0}"
+    "code{background:#f2ead8;padding:2px 5px;border-radius:5px}"
+    "button{border:1px solid #d8c9a8;background:#fff;border-radius:999px;padding:5px 10px;cursor:pointer}"
+    "@media(max-width:560px){.metrics{grid-template-columns:repeat(2,1fr)}.answers{grid-template-columns:1fr}.hero h1{font-size:34px}}"
+)
+
+
+def _page_open(symbol):
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>" + _esc(symbol) + " - TVibe Check</title>"
+        "<style>" + _CSS + "</style></head><body><main>"
+        '<div class="brand">TVIBE CHECK BEFORE YOU BUY</div>'
+    )
+
+
+def _mint_line(mint, short_mint):
+    return (
+        '<div class="muted">Mint ' + _esc(short_mint) +
+        ' <button onclick="navigator.clipboard.writeText(this.dataset.mint)" data-mint="' +
+        _esc(mint) + '">Copy</button></div>'
+    )
+
+
+def _metric(value, label):
+    return '<div class="metric"><b>' + _esc(value) + "</b><span>" + _esc(label) + "</span></div>"
+
+
 def _render_stable(data, mint):
     summary = plain_summary(data)
     symbol = data.get("symbol") or "Stablecoin"
@@ -479,29 +526,286 @@ def _render_stable(data, mint):
     checked = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     short_mint = (mint[:6] + "..." + mint[-6:]) if len(mint) > 14 else mint
     reasons_html = "".join("<li>" + _esc(x) + "</li>" for x in summary["top_reasons"])
-    return """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>""" + _esc(symbol) + """ - TVibe Check</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f6f1e7;color:#171717;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
-main{max-width:760px;margin:0 auto;padding:18px 14px 36px}.brand{text-align:center;letter-spacing:.14em;font-size:12px;color:#6b6252;margin:4px 0 12px}
-.card{background:#fffdf7;border:1px solid #eadfc8;border-radius:18px;padding:18px;margin:12px 0;box-shadow:0 2px 10px rgba(80,60,20,.05)}
-.token{text-align:center;color:#6b6252;font-size:13px}.hero{text-align:center}.hero h1{font-size:40px;line-height:1.05;margin:10px 0;color:#344054}
-.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:16px}.metric{background:#fbf3df;border-radius:12px;padding:10px 6px;text-align:center}
-.metric b{display:block;font-size:16px}.metric span{font-size:11px;color:#6b6252}.answers{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.answer{background:#fff;border:1px solid #eadfc8;border-radius:14px;padding:13px}.answer h2,.card>h2{font-size:18px;margin:0 0 8px}
-p{line-height:1.5}.muted{color:#6b6252;font-size:13px}ul{padding-left:20px;line-height:1.55}
-button{border:1px solid #d8c9a8;background:#fff;border-radius:999px;padding:5px 10px;cursor:pointer}
-@media(max-width:560px){.metrics{grid-template-columns:repeat(2,1fr)}.answers{grid-template-columns:1fr}.hero h1{font-size:34px}}
-</style></head><body><main>
-<div class="brand">TVIBE CHECK BEFORE YOU BUY</div>
-<section class="card hero">
-<div class="token"><b>""" + _esc(symbol) + """</b></div>
-<h1>STABLECOIN - NOT SCORED</h1>
-<div class="muted">Mint """ + _esc(short_mint) + """ <button onclick="navigator.clipboard&&navigator.clipboard.writeText('""" + _esc(mint) + """')">Copy</button></div>
-<div class="metrics">
-<div class="metric"><b>""" + _esc(issuer) + """</b><span>Issuer</span></div>
-<div class="metric"><b>Dollar stablecoin</b><span>Type</span></div>
-<div class="metric"><b>Not scored</b><span>Risk score</span></div>
-<div class="metric"><b>Issuer-managed</b><span>Mint
+    parts = [
+        _page_open(symbol),
+        '<section class="card hero stable">',
+        '<div class="token"><b>' + _esc(symbol) + "</b></div>",
+        "<h1>STABLECOIN - NOT SCORED</h1>",
+        _mint_line(mint, short_mint),
+        '<div class="metrics">',
+        _metric(issuer, "Issuer"),
+        _metric("Dollar stablecoin", "Type"),
+        _metric("Not scored", "Risk score"),
+        _metric("Issuer-managed", "Mint / freeze controls"),
+        "</div>",
+        '<p class="muted">Checked just now (' + _esc(checked) + "). Identity matched by exact mint.</p>",
+        "</section>",
+        '<section class="answers">',
+        '<div class="answer"><h2>What this is</h2><p>This is a dollar stablecoin, not a meme trade.</p></div>',
+        '<div class="answer"><h2>What TVibe does not score</h2>'
+        "<p>Issuer, reserve and depeg risk are not assessed on this page.</p></div>",
+        "</section>",
+        '<section class="card"><h2>Why</h2><ul>' + reasons_html + "</ul>",
+        '<p class="muted">Confidence: High - Stablecoin identity matched by exact mint.</p>',
+        '<p><a href="/pro_json?mint=' + _esc(mint) + '">Open raw JSON</a></p></section>',
+        '<p class="muted">Not financial advice. Not scored does not mean risk-free.</p>',
+        "</main></body></html>",
+    ]
+    return "".join(parts)
+
+
+def _render(data, mint):
+    if _is_stable(data):
+        return _render_stable(data, mint)
+    summary = plain_summary(data)
+    symbol = data.get("symbol") or data.get("name") or "Token"
+    name = data.get("name") or ""
+    risk = _num(data.get("risk_score"))
+    checked = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    valid = data.get("valid_for_s")
+    short_mint = (mint[:6] + "..." + mint[-6:]) if len(mint) > 14 else mint
+    exit_status, exit_text = _exit_plain(data)
+    outside_status, outside_text = _outside_plain(data)
+    advanced = _advanced_plain(data)
+    flags = data.get("flags") or []
+
+    reasons_html = "".join("<li>" + _esc(x) + "</li>" for x in summary["top_reasons"])
+    if not reasons_html:
+        reasons_html = "<li>No single dominant reason was returned.</li>"
+
+    rows_html = ""
+    for row in summary["checks"]:
+        points = row.get("points")
+        points_text = ""
+        if points is not None:
+            points_text = "<span class='points'>+" + format(points, ".0f") + " risk points</span>"
+            if row.get("conflict"):
+                points_text += "<span class='points warn'>engine points do not resolve the conflict</span>"
+        rows_html += (
+            "<section class='check'>"
+            "<div class='check-head'><div><h3>" + _esc(row["name"]) + "</h3>"
+            "<p class='question'>" + _esc(row["question"]) + "</p></div>"
+            "<span class='pill " + _esc(row["status"].lower()) + "'>" + _esc(row["status"]) + "</span></div>"
+            "<p>" + _esc(row["plain"]) + "</p>" + points_text + "</section>"
+        )
+
+    unknowns_html = "".join("<li>" + _esc(x) + "</li>" for x in summary["unknowns"])
+    if not unknowns_html:
+        unknowns_html = "<li>No major unknown was reported.</li>"
+    advanced_html = "".join("<li>" + _esc(x) + "</li>" for x in advanced)
+    flags_html = "".join("<li><code>" + _esc(x) + "</code></li>" for x in flags)
+    confidence_line = summary["confidence"].title()
+    if summary["confidence_note"]:
+        confidence_line += " - " + summary["confidence_note"]
+
+    risk_text = "Not scored" if risk is None else format(risk, ".0f") + "/100"
+    token_line = '<div class="token"><b>' + _esc(symbol) + "</b>"
+    if name and name != symbol:
+        token_line += " - " + _esc(name)
+    token_line += "</div>"
+    checked_line = '<p class="muted">Checked just now (' + _esc(checked) + ")"
+    if valid:
+        checked_line += " - valid about " + _esc(valid) + "s"
+    checked_line += ". Risk score ranks danger; it is not a probability.</p>"
+
+    parts = [
+        _page_open(symbol),
+        '<section class="card hero ' + _esc(summary["tone"]) + '">',
+        token_line,
+        "<h1>" + _esc(summary["headline"]) + "</h1>",
+        _mint_line(mint, short_mint),
+        '<div class="metrics">',
+        _metric(risk_text, "Risk score"),
+        _metric(_money(data.get("liquidity_usd")), "Liquidity"),
+        _metric(_money(data.get("volume_24h")), "Volume, 24h window"),
+        _metric(_age(data.get("age_h")), "Age"),
+        "</div>",
+        checked_line,
+        "</section>",
+        '<section class="answers">',
+        '<div class="answer"><h2>If you have not bought</h2><p>' + _esc(summary["if_not_bought"]) + "</p></div>",
+        '<div class="answer"><h2>If you already hold</h2><p>' + _esc(summary["if_holding"]) + "</p></div>",
+        "</section>",
+        '<section class="card"><h2>Why</h2><ul>' + reasons_html + "</ul>",
+        '<p class="muted">Confidence: ' + _esc(confidence_line) + "</p></section>",
+        '<section class="card"><h2>Five checks</h2>' + rows_html + "</section>",
+        '<section class="card"><h2>Can you exit?</h2>',
+        '<p><span class="pill ' + _esc(exit_status.lower()) + '">' + _esc(exit_status) + "</span></p>",
+        "<p>" + _esc(exit_text) + "</p></section>",
+        '<section class="card"><h2>Outside cross-check</h2>',
+        '<p><span class="pill ' + _esc(outside_status.lower()) + '">' + _esc(outside_status) + "</span></p>",
+        "<p>" + _esc(outside_text) + "</p>",
+        "<details><summary>More data</summary>",
+        "<h3>What we still do not know</h3><ul>" + unknowns_html + "</ul>",
+    ]
+    if advanced_html:
+        parts.append("<h3>Advanced risks</h3><ul>" + advanced_html + "</ul>")
+    if flags_html:
+        parts.append("<h3>Raw flags</h3><ul>" + flags_html + "</ul>")
+    parts.extend([
+        '<p><a href="/pro_json?mint=' + _esc(mint) + '">Open raw JSON</a></p>',
+        "</details></section>",
+        '<p class="muted">Not financial advice. Even NO HARD FAIL FOUND does not mean safe. Always check yourself.</p>',
+        "</main></body></html>",
+    ])
+    return "".join(parts)
+
+
+def install(app, g=None):
+    import asyncio
+    from fastapi import Request
+    from fastapi.responses import HTMLResponse, JSONResponse
+
+    cur = app
+    for _ in range(10):
+        nxt = None
+        for attr in ("inner", "app", "_app", "wrapped", "_inner"):
+            try:
+                c = getattr(cur, attr, None)
+            except Exception:
+                c = None
+            if c is not None and c is not cur and hasattr(c, "router"):
+                nxt = c
+                break
+        if nxt is None:
+            break
+        cur = nxt
+    inner = cur
+    routes = getattr(getattr(inner, "router", inner), "routes", None)
+    if routes is None:
+        print("[v92] no routes")
+        return False
+
+    def _find(path):
+        for r in list(routes):
+            if getattr(r, "path", "") == path:
+                ep = getattr(r, "endpoint", None)
+                if ep is not None:
+                    return ep
+        return None
+
+    old_json = _find("/pro_json")
+    old_check = _find("/check")
+    print("[v92] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") != "/v92-health"]
+
+    async def _aw(v):
+        if asyncio.iscoroutine(v):
+            return await v
+        return v
+
+    def _call(ep, req, mint):
+        if ep is None:
+            return {"_err": "endpoint not found"}
+        try:
+            params = inspect.signature(ep).parameters
+        except Exception:
+            params = {}
+        kwargs = {}
+        if "mint" in params:
+            kwargs["mint"] = mint
+        if "request" in params:
+            kwargs["request"] = req
+        if "req" in params:
+            kwargs["req"] = req
+        if "token" in params:
+            kwargs["token"] = ""
+        try:
+            if kwargs:
+                return ep(**kwargs)
+            if len(params) == 0:
+                return ep()
+            return ep(req)
+        except Exception as e:
+            return {"_err": type(e).__name__ + ": " + str(e)[:160]}
+
+    def _body_json(resp):
+        if isinstance(resp, dict):
+            return resp
+        try:
+            body = getattr(resp, "body", None)
+            if body is None:
+                return None
+            txt = body.decode(errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+            data = json.loads(txt)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _mint_of(request):
+        qp = dict(getattr(request, "query_params", {}) or {})
+        return (qp.get("mint") or "").strip()
+
+    async def _health(request: Request):
+        return JSONResponse({
+            "status": "ok",
+            "version": VERSION,
+            "v92": True,
+            "fixes": [
+                "plain_english_result_page",
+                "plain_english_json_summary",
+                "holder_conflict_unknown",
+                "split_buy_and_holding_actions",
+                "unknown_never_green",
+                "stablecoin_short_page",
+                "authority_unknown_not_renounced",
+                "exit_tiny_quote_watch",
+            ],
+        })
+
+    async def _json_delegate(ep, request, route_name):
+        mint = _mint_of(request)
+        if not mint:
+            return JSONResponse({"error": "need mint"}, status_code=400)
+        raw = _call(ep, request, mint)
+        raw = await _aw(raw)
+        if isinstance(raw, dict) and "_err" in raw:
+            print("[v92] " + route_name + " upstream error: " + str(raw.get("_err")))
+            return JSONResponse(
+                {"error": "upstream_error", "route": route_name, "retryable": True, "version": VERSION},
+                status_code=503,
+            )
+        data = _body_json(raw)
+        if data is None:
+            return raw
+        out = dict(data)
+        out["plain_english"] = plain_summary(out)
+        out["ui_version"] = VERSION
+        return JSONResponse(out, status_code=getattr(raw, "status_code", 200) or 200)
+
+    async def _pro_json_new(request: Request):
+        return await _json_delegate(old_json, request, "/pro_json")
+
+    async def _check_new(request: Request):
+        return await _json_delegate(old_check, request, "/check")
+
+    async def _pro_new(request: Request):
+        mint = _mint_of(request)
+        if not mint:
+            return HTMLResponse("<h3>Need mint</h3>", status_code=400)
+        raw = _call(old_json, request, mint)
+        raw = await _aw(raw)
+        if isinstance(raw, dict) and "_err" in raw:
+            data = {"mint": mint, "verdict": "unverified", "status": "source_error", "why": str(raw.get("_err"))}
+            return HTMLResponse(_render(data, mint), status_code=503)
+        data = _body_json(raw)
+        if data is None:
+            return HTMLResponse("<h3>Cannot read token data yet. Try again.</h3>", status_code=503)
+        status = getattr(raw, "status_code", 200) or 200
+        return HTMLResponse(_render(data, mint), status_code=status)
+
+    n0 = len(routes)
+    inner.add_api_route("/v92-health", _health, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/pro", _pro_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/simple", _pro_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/pro_json", _pro_json_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/check", _check_new, methods=["GET"], include_in_schema=False)
+    added = len(routes) - n0
+    new = routes[-added:]
+    del routes[-added:]
+    routes[0:0] = new
+    print("[v92] installed " + str(added) + " routes PLAIN-ENGLISH")
+    return True
+
+
+__all__ = ["install", "VERSION", "plain_summary"]
