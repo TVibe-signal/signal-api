@@ -1,4 +1,4 @@
-# TVibe V92.1 - Plain-English result layer.
+# TVibe V92.2 - Plain-English result layer + ASGI intercept. Build 2026-12-21b.
 # Rename this file to outcome_v92.py on GitHub.
 # Install AFTER outcome_v91:
 #     import outcome_v92
@@ -8,7 +8,7 @@ import inspect
 import json
 from datetime import datetime, timezone
 
-VERSION = "V92.1"
+VERSION = "V92.2"
 
 
 def _num(v):
@@ -794,6 +794,45 @@ def install(app, g=None):
         status = getattr(raw, "status_code", 200) or 200
         return HTMLResponse(_render(data, mint), status_code=status)
 
+    # V92.2: route registration alone proved unreliable live (installed log,
+    # but /v92-health returned plain Not Found). Intercept the 5 paths at
+    # ASGI level on the OUTER app object install() was handed, so the paths
+    # are served regardless of which inner router owns the old routes.
+    _handlers = {
+        "/v92-health": _health,
+        "/pro": _pro_new,
+        "/simple": _pro_new,
+        "/pro_json": _pro_json_new,
+        "/check": _check_new,
+    }
+
+    class _V92ASGI:
+        def __init__(self, inner_app):
+            self.inner = inner_app
+            self.app = inner_app
+
+        async def __call__(self, scope, receive, send):
+            if scope.get("type") == "http" and scope.get("method") == "GET":
+                handler = _handlers.get(scope.get("path") or "")
+                if handler is not None:
+                    req = Request(scope, receive=receive)
+                    resp = await handler(req)
+                    await resp(scope, receive, send)
+                    return
+            await self.inner(scope, receive, send)
+
+    mode = "route-only"
+    try:
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V92ASGI):
+            app.inner = _V92ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V92ASGI)
+            mode = "middleware"
+    except Exception as e:
+        print("[v92] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
+
     n0 = len(routes)
     inner.add_api_route("/v92-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/pro", _pro_new, methods=["GET"], include_in_schema=False)
@@ -804,7 +843,7 @@ def install(app, g=None):
     new = routes[-added:]
     del routes[-added:]
     routes[0:0] = new
-    print("[v92] installed " + str(added) + " routes PLAIN-ENGLISH")
+    print("[v92] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH")
     return True
 
 
