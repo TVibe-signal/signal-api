@@ -1,0 +1,684 @@
+"""TVibe V92 - Plain-English result layer.
+
+Goal: make every user-facing feature understandable in one pass.
+- /pro and /simple render one clean page from /pro_json data.
+- /pro_json and /check keep every old field and gain `plain_english`.
+- The scoring engine is untouched: verdict, grade, action and risk_score
+  are never changed here.
+- Holder data conflicts are shown as Unknown, never as whale risk 0.
+- Unknown is never green. VC / unlock / raw source cards move to details.
+
+Install AFTER outcome_v91 so the stablecoin front guard stays in front:
+    import outcome_v92
+    outcome_v92.install(app)
+"""
+import html
+import inspect
+import json
+from datetime import datetime, timezone
+
+VERSION = "V92"
+
+
+def _num(v):
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+def _d(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _esc(v):
+    return html.escape("" if v is None else str(v), quote=True)
+
+
+def _money(v):
+    n = _num(v)
+    if n is None:
+        return "Unknown"
+    if abs(n) >= 1000000:
+        return "$" + format(n / 1000000, ".2f").rstrip("0").rstrip(".") + "M"
+    return "$" + format(n, ",.0f")
+
+
+def _pct(v):
+    n = _num(v)
+    return "Unknown" if n is None else format(n, ".2f").rstrip("0").rstrip(".") + "%"
+
+
+def _age(v):
+    n = _num(v)
+    if n is None:
+        return "Unknown"
+    if n < 48:
+        return format(n, ".1f").rstrip("0").rstrip(".") + "h"
+    return format(n / 24, ".1f").rstrip("0").rstrip(".") + "d"
+
+
+def _status_from_points(points):
+    n = _num(points)
+    if n is None:
+        return "Unknown"
+    if n <= 0:
+        return "OK"
+    if n <= 11:
+        return "Watch"
+    return "Danger"
+
+
+def _holder_view(data):
+    legacy = _d(data.get("holders"))
+    onchain = _d(data.get("holders_onchain"))
+    unified = _d(data.get("holders_unified")) or _d(onchain.get("unified"))
+    wallet_top1 = _num(legacy.get("top1_pct"))
+    if wallet_top1 is None:
+        wallet_top1 = _num(unified.get("legacy_top1_pct"))
+    wallet_top10 = _num(legacy.get("top10_pct"))
+    if wallet_top10 is None:
+        wallet_top10 = _num(unified.get("legacy_top10_pct"))
+    raw_top1 = _num(unified.get("top1_pct"))
+    if raw_top1 is None:
+        raw_top1 = _num(onchain.get("canonical_top1_pct"))
+    if raw_top1 is None:
+        raw_top1 = _num(onchain.get("top1_pct"))
+    raw_top10 = _num(unified.get("top10_pct"))
+    if raw_top10 is None:
+        raw_top10 = _num(onchain.get("top10_pct"))
+    pool_pct = _num(legacy.get("pool_pct"))
+    burned_pct = _num(legacy.get("burned_pct"))
+    raw_looks_like_pool = (
+        raw_top1 is not None and pool_pct is not None and abs(raw_top1 - pool_pct) <= 2
+    )
+    conflict = (
+        wallet_top1 is not None and raw_top1 is not None
+        and abs(raw_top1 - wallet_top1) >= 5 and not raw_looks_like_pool
+    )
+    if conflict:
+        status = "Unknown"
+        plain = (
+            "Largest wallet view is " + _pct(wallet_top1) +
+            ", but the largest raw on-chain account is " + _pct(raw_top1) +
+            ". We cannot tell yet if that account is a pool or a person, "
+            "so whale risk is not treated as zero."
+        )
+    elif wallet_top1 is not None:
+        status = "Danger" if wallet_top1 >= 20 else ("Watch" if wallet_top1 >= 10 else "OK")
+        plain = (
+            "Largest wallet holds " + _pct(wallet_top1) +
+            "; top 10 wallets hold " + _pct(wallet_top10) + "."
+        )
+        if raw_looks_like_pool:
+            plain += " The largest raw account matches the pool share and is excluded."
+    elif raw_top1 is not None:
+        status = "Unknown"
+        plain = (
+            "Largest raw account holds " + _pct(raw_top1) +
+            ", but it has not been classified as pool, burn or wallet."
+        )
+    else:
+        status = "Unknown"
+        plain = "Holder data is missing, so whale risk cannot be judged."
+    return {
+        "status": status,
+        "plain": plain,
+        "wallet_top1_pct": wallet_top1,
+        "wallet_top10_pct": wallet_top10,
+        "raw_top1_pct": raw_top1,
+        "raw_top10_pct": raw_top10,
+        "pool_pct": pool_pct,
+        "burned_pct": burned_pct,
+        "conflict": conflict,
+    }
+
+
+def _headline(data):
+    verdict = str(data.get("verdict") or "").lower()
+    action = str(data.get("action") or "").lower()
+    label = str(data.get("label") or "").upper()
+    grade = str(data.get("grade") or "").upper()
+    risk = _num(data.get("risk_score"))
+    status = str(data.get("status") or "").lower()
+    if data.get("is_stablecoin") or verdict == "stablecoin" or grade == "STABLE":
+        return {
+            "headline": "STABLECOIN - NOT SCORED",
+            "tone": "stable",
+            "if_not_bought": "This is a dollar stablecoin, not a meme trade.",
+            "if_holding": "Mint and freeze controls belong to the issuer by design.",
+        }
+    if verdict in ("unverified", "unknown") or status in ("source_error", "error") or data.get("error"):
+        return {
+            "headline": "CANNOT JUDGE YET",
+            "tone": "unknown",
+            "if_not_bought": "Wait. Key market data is missing or the source is busy.",
+            "if_holding": "Do not add until a fresh check succeeds.",
+        }
+    if verdict == "avoid" or action in ("avoid", "sell", "exit") or label in ("DON'T BUY", "SELL") or (risk is not None and risk >= 60):
+        return {
+            "headline": "DON'T BUY",
+            "tone": "danger",
+            "if_not_bought": "Skip this setup. The risk checks are too weak.",
+            "if_holding": "Consider exiting and do not add. This is separate from the buy decision.",
+        }
+    if verdict == "caution" or action == "review" or label == "HOLD-BUY" or (risk is not None and risk >= 35):
+        return {
+            "headline": "WAIT - NOT CLEAN",
+            "tone": "watch",
+            "if_not_bought": "Do not rush in. Wait for cleaner data or use only size you can lose.",
+            "if_holding": "Do not add. Reduce size if this position is too big to lose.",
+        }
+    return {
+        "headline": "NO HARD FAIL FOUND",
+        "tone": "ok",
+        "if_not_bought": "No hard fail was found. This is not a buy signal.",
+        "if_holding": "Keep checking liquidity and holders. Conditions can change fast.",
+    }
+
+
+def _check_rows(data):
+    breakdown = _d(data.get("breakdown"))
+    holder = _holder_view(data)
+    liq = _num(data.get("liquidity_usd"))
+    vol = _num(data.get("volume_24h"))
+    age = _num(data.get("age_h"))
+    ratio = (vol / liq) if (vol is not None and liq not in (None, 0)) else None
+    market_plain = "Age " + _age(age) + ", liquidity " + _money(liq) + ", volume " + _money(vol) + "."
+    if ratio is not None:
+        market_plain += " Volume is " + format(ratio, ".0f") + "x liquidity."
+    if age is not None and age < 3:
+        market_plain += " Very new tokens can change or vanish fast."
+
+    lp = _d(data.get("lp_lock"))
+    lp_status_raw = str(lp.get("status") or "unknown").lower()
+    lp_points = _num(breakdown.get("lp"))
+    if lp_status_raw in ("locked", "burned", "verified"):
+        lp_status = "OK"
+        lp_plain = "Liquidity lock is verified" + ((" at " + _pct(lp.get("pct_locked"))) if _num(lp.get("pct_locked")) is not None else "") + "."
+    elif lp_status_raw in ("unlocked", "not_locked"):
+        lp_status = "Danger"
+        lp_plain = "Liquidity is not locked. It can be pulled."
+    else:
+        lp_status = "Danger" if (lp_points is not None and lp_points >= 12) else "Unknown"
+        dex = lp.get("dex") or "this DEX"
+        lp_plain = "Lock cannot be verified on " + str(dex) + " yet. Assume liquidity can be pulled."
+
+    dev = _d(data.get("dev"))
+    creator = dev.get("creator")
+    dev_holds = _num(dev.get("dev_holds_pct"))
+    if creator:
+        dev_status = "Danger" if (dev_holds is not None and dev_holds >= 10) else "Watch"
+        dev_plain = "Creator found. Creator holds " + _pct(dev_holds) + "."
+    else:
+        dev_status = "Unknown"
+        dev_plain = "Creator not identified, so creator holdings are unknown."
+
+    onchain = _d(data.get("onchain"))
+    mint_auth = onchain.get("mint_authority")
+    freeze_auth = onchain.get("freeze_authority")
+    if onchain.get("available") is False:
+        auth_status = "Unknown"
+        auth_plain = "Mint and freeze controls could not be checked."
+    elif mint_auth or freeze_auth:
+        auth_status = "Danger"
+        parts = []
+        if mint_auth:
+            parts.append("new tokens can still be minted")
+        if freeze_auth:
+            parts.append("wallets can still be frozen")
+        auth_plain = "Control risk: " + " and ".join(parts) + "."
+    else:
+        auth_status = "OK"
+        auth_plain = "Mint and freeze authority are renounced."
+
+    rows = [
+        {
+            "key": "market",
+            "name": "Market heat",
+            "question": "Is it too new or overheated?",
+            "status": _status_from_points(breakdown.get("market")),
+            "points": _num(breakdown.get("market")),
+            "plain": market_plain,
+        },
+        {
+            "key": "holders",
+            "name": "Whale control",
+            "question": "Can one wallet dump on you?",
+            "status": holder["status"],
+            "points": _num(breakdown.get("holder")),
+            "plain": holder["plain"],
+            "conflict": holder["conflict"],
+        },
+        {
+            "key": "liquidity",
+            "name": "Liquidity lock",
+            "question": "Can the liquidity be pulled?",
+            "status": lp_status,
+            "points": lp_points,
+            "plain": lp_plain,
+        },
+        {
+            "key": "creator",
+            "name": "Creator",
+            "question": "Who made it and how much do they hold?",
+            "status": dev_status,
+            "points": _num(breakdown.get("dev")),
+            "plain": dev_plain,
+        },
+        {
+            "key": "controls",
+            "name": "Mint / freeze controls",
+            "question": "Can the team mint more or freeze wallets?",
+            "status": auth_status,
+            "points": _num(breakdown.get("authority")),
+            "plain": auth_plain,
+        },
+    ]
+    return rows, holder
+
+
+def _reasons(data, rows, holder):
+    out = []
+    flags = [str(x).lower() for x in (data.get("flags") or [])]
+    liq = _num(data.get("liquidity_usd"))
+    vol = _num(data.get("volume_24h"))
+    age = _num(data.get("age_h"))
+    ratio = (vol / liq) if (vol is not None and liq not in (None, 0)) else None
+    if age is not None and age < 3:
+        out.append("Only " + _age(age) + " old, so there is almost no track record.")
+    if liq is not None and liq < 25000:
+        out.append("Liquidity is only " + _money(liq) + ", so exits can move price hard.")
+    if ratio is not None and ratio >= 10:
+        out.append("Volume is " + format(ratio, ".0f") + "x liquidity, which can mean wash trading or extreme churn.")
+    if holder.get("conflict"):
+        out.append("Holder sources conflict, so whale risk is unknown, not zero.")
+    if "lp_unverified_dex" in flags or "lp_unverified" in flags:
+        out.append("Liquidity lock is unverified, so assume it can be pulled.")
+    if "dev_unknown" in flags:
+        out.append("Creator is unknown, so creator holdings cannot be checked.")
+    if "honeypot" in flags:
+        out.append("Sellability risk was flagged.")
+    if "mint_authority" in flags:
+        out.append("Mint authority is still active.")
+    if "freeze_authority" in flags:
+        out.append("Freeze authority is still active.")
+    if not out:
+        why = str(data.get("why") or "").strip()
+        if why:
+            out.append(why)
+    # Keep order, remove duplicates, cap at four.
+    clean = []
+    for item in out:
+        if item not in clean:
+            clean.append(item)
+    return clean[:4]
+
+
+def _unknowns(data, holder):
+    out = []
+    dq = _d(data.get("data_quality"))
+    missing = dq.get("missing") or []
+    if isinstance(missing, list):
+        for item in missing:
+            out.append("Missing data: " + str(item).replace("_", " ") + ".")
+    if holder.get("conflict"):
+        out.append("Largest raw holder account is not classified yet.")
+    dev = _d(data.get("dev"))
+    if not dev.get("creator"):
+        out.append("Creator identity and holdings.")
+    lp = _d(data.get("lp_lock"))
+    if str(lp.get("status") or "").lower() not in ("locked", "burned", "verified"):
+        out.append("Liquidity lock status.")
+    jup = _d(data.get("jupiter_quote"))
+    if jup.get("tradable") is True and _num(jup.get("price_impact_pct")) is None:
+        out.append("Real exit cost. A route exists, but price impact is missing.")
+    clean = []
+    for item in out:
+        if item not in clean:
+            clean.append(item)
+    return clean[:5]
+
+
+def _confidence(data, holder, unknowns):
+    base = str(data.get("confidence") or "unknown").lower()
+    if holder.get("conflict"):
+        return "low", "Holder sources conflict."
+    if base == "high" and unknowns:
+        return "medium", "Some checks are still unknown."
+    if base in ("high", "medium", "low"):
+        return base, ""
+    return "unknown", "Confidence was not provided by the engine."
+
+
+def plain_summary(data):
+    if not isinstance(data, dict):
+        data = {}
+    head = _headline(data)
+    rows, holder = _check_rows(data)
+    unknowns = _unknowns(data, holder)
+    confidence, confidence_note = _confidence(data, holder, unknowns)
+    return {
+        "headline": head["headline"],
+        "tone": head["tone"],
+        "if_not_bought": head["if_not_bought"],
+        "if_holding": head["if_holding"],
+        "top_reasons": _reasons(data, rows, holder),
+        "checks": rows,
+        "unknowns": unknowns,
+        "confidence": confidence,
+        "confidence_note": confidence_note,
+        "holder_conflict": bool(holder.get("conflict")),
+        "risk_score_note": "Risk score ranks danger. It is not a probability.",
+    }
+
+
+def _exit_plain(data):
+    jup = _d(data.get("jupiter_quote"))
+    impact = _num(jup.get("price_impact_pct"))
+    if jup.get("tradable") is True:
+        text = "A sell route was found on Jupiter."
+        if impact is not None:
+            text += " Quoted price impact: " + _pct(impact) + "."
+        else:
+            text += " Exit cost is still unknown because price impact is missing."
+        return "Watch" if impact is None else "OK", text
+    if jup.get("tradable") is False:
+        return "Danger", "No Jupiter sell route was found. Treat exit as unsafe until proven otherwise."
+    return "Unknown", "Sell route could not be checked."
+
+
+def _outside_plain(data):
+    rug = _d(data.get("rugcheck"))
+    dex = _d(data.get("dexscreener"))
+    if rug.get("status") == "ok":
+        text = (
+            "RugCheck score " + str(rug.get("score")) +
+            " with " + str(rug.get("risk_count", 0)) + " listed risks. " +
+            "That score uses different rules, so it can disagree with TVibe."
+        )
+        status = "Watch"
+    else:
+        text = "RugCheck has no usable result yet."
+        status = "Unknown"
+    if dex.get("pair_count") is not None:
+        text += " DexScreener sees " + str(dex.get("pair_count")) + " pairs."
+    return status, text
+
+
+def _advanced_plain(data):
+    risks = _d(data.get("risks"))
+    labels = {
+        "bundle": "Many wallets controlled by one person",
+        "honeypot": "Cannot sell",
+        "sniper": "Bots bought first",
+    }
+    out = []
+    for key, label in labels.items():
+        if key in risks:
+            out.append(label + ": " + str(risks.get(key)))
+    return out
+
+
+def _render(data, mint):
+    summary = plain_summary(data)
+    symbol = data.get("symbol") or data.get("name") or "Token"
+    name = data.get("name") or ""
+    risk = _num(data.get("risk_score"))
+    checked = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    valid = data.get("valid_for_s")
+    short_mint = (mint[:6] + "..." + mint[-6:]) if len(mint) > 14 else mint
+    exit_status, exit_text = _exit_plain(data)
+    outside_status, outside_text = _outside_plain(data)
+    advanced = _advanced_plain(data)
+    flags = data.get("flags") or []
+
+    reasons_html = "".join("<li>" + _esc(x) + "</li>" for x in summary["top_reasons"])
+    if not reasons_html:
+        reasons_html = "<li>No single dominant reason was returned.</li>"
+
+    rows_html = ""
+    for row in summary["checks"]:
+        points = row.get("points")
+        points_text = ""
+        if points is not None:
+            points_text = "<span class='points'>+" + format(points, ".0f") + " risk points</span>"
+            if row.get("conflict"):
+                points_text += "<span class='points warn'>engine points do not resolve the conflict</span>"
+        rows_html += (
+            "<section class='check'>"
+            "<div class='check-head'><div><h3>" + _esc(row["name"]) + "</h3>"
+            "<p class='question'>" + _esc(row["question"]) + "</p></div>"
+            "<span class='pill " + _esc(row["status"].lower()) + "'>" + _esc(row["status"]) + "</span></div>"
+            "<p>" + _esc(row["plain"]) + "</p>" + points_text + "</section>"
+        )
+
+    unknowns_html = "".join("<li>" + _esc(x) + "</li>" for x in summary["unknowns"])
+    if not unknowns_html:
+        unknowns_html = "<li>No major unknown was reported.</li>"
+    advanced_html = "".join("<li>" + _esc(x) + "</li>" for x in advanced)
+    flags_html = "".join("<li><code>" + _esc(x) + "</code></li>" for x in flags)
+    confidence_line = summary["confidence"].title()
+    if summary["confidence_note"]:
+        confidence_line += " - " + summary["confidence_note"]
+
+    return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>""" + _esc(symbol) + """ - TVibe Check</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f1e7;color:#171717;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:760px;margin:0 auto;padding:18px 14px 36px}.brand{text-align:center;letter-spacing:.14em;font-size:12px;color:#6b6252;margin:4px 0 12px}
+.card{background:#fffdf7;border:1px solid #eadfc8;border-radius:18px;padding:18px;margin:12px 0;box-shadow:0 2px 10px rgba(80,60,20,.05)}
+.token{text-align:center;color:#6b6252;font-size:13px}.hero{text-align:center}.hero h1{font-size:42px;line-height:1.05;margin:10px 0}
+.hero.danger h1{color:#b42318}.hero.watch h1{color:#9a6700}.hero.ok h1{color:#067647}.hero.unknown h1,.hero.stable h1{color:#344054}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:16px}.metric{background:#fbf3df;border-radius:12px;padding:10px 6px;text-align:center}
+.metric b{display:block;font-size:17px}.metric span{font-size:11px;color:#6b6252}.answers{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.answer{background:#fff;border:1px solid #eadfc8;border-radius:14px;padding:13px}.answer h2,.card>h2{font-size:18px;margin:0 0 8px}
+p{line-height:1.5}.muted{color:#6b6252;font-size:13px}ul{padding-left:20px;line-height:1.55}.check{border-top:1px solid #eee2cb;padding:14px 0}
+.check:first-of-type{border-top:0}.check-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.check h3{margin:0;font-size:17px}
+.question{margin:3px 0 0;color:#6b6252;font-size:13px}.pill{border-radius:999px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap}
+.pill.ok{background:#dcfae6;color:#067647}.pill.watch{background:#fef0c7;color:#93370d}.pill.danger{background:#fee4e2;color:#b42318}.pill.unknown{background:#eaecf0;color:#344054}
+.points{display:inline-block;margin-right:8px;color:#6b6252;font-size:12px}.points.warn{color:#b42318;font-weight:700}
+details{margin-top:12px}summary{cursor:pointer;font-weight:800;padding:8px 0}code{background:#f2ead8;padding:2px 5px;border-radius:5px}
+button{border:1px solid #d8c9a8;background:#fff;border-radius:999px;padding:5px 10px;cursor:pointer}
+@media(max-width:560px){.metrics{grid-template-columns:repeat(2,1fr)}.answers{grid-template-columns:1fr}.hero h1{font-size:36px}}
+</style></head><body><main>
+<div class="brand">TVIBE CHECK BEFORE YOU BUY</div>
+<section class="card hero """ + _esc(summary["tone"]) + """">
+<div class="token"><b>""" + _esc(symbol) + """</b>""" + ((" - " + _esc(name)) if name and name != symbol else "") + """</div>
+<h1>""" + _esc(summary["headline"]) + """</h1>
+<div class="muted">Mint """ + _esc(short_mint) + """ <button onclick="navigator.clipboard&&navigator.clipboard.writeText('""" + _esc(mint) + """')">Copy</button></div>
+<div class="metrics">
+<div class="metric"><b>""" + ("Not scored" if risk is None else format(risk, ".0f") + "/100") + """</b><span>Risk score</span></div>
+<div class="metric"><b>""" + _esc(_money(data.get("liquidity_usd"))) + """</b><span>Liquidity</span></div>
+<div class="metric"><b>""" + _esc(_money(data.get("volume_24h"))) + """</b><span>Volume, 24h window</span></div>
+<div class="metric"><b>""" + _esc(_age(data.get("age_h"))) + """</b><span>Age</span></div>
+</div>
+<p class="muted">Checked """ + _esc(checked) + ((" - valid about " + _esc(valid) + "s") if valid else "") + """. Risk score ranks danger; it is not a probability.</p>
+</section>
+
+<section class="answers">
+<div class="answer"><h2>If you have not bought</h2><p>""" + _esc(summary["if_not_bought"]) + """</p></div>
+<div class="answer"><h2>If you already hold</h2><p>""" + _esc(summary["if_holding"]) + """</p></div>
+</section>
+
+<section class="card"><h2>Why</h2><ul>""" + reasons_html + """</ul>
+<p class="muted">Confidence: """ + _esc(confidence_line) + """</p></section>
+
+<section class="card"><h2>Five checks</h2>""" + rows_html + """</section>
+
+<section class="card"><h2>Can you exit?</h2>
+<p><span class="pill """ + _esc(exit_status.lower()) + """">""" + _esc(exit_status) + """</span></p>
+<p>""" + _esc(exit_text) + """</p></section>
+
+<section class="card"><h2>Outside cross-check</h2>
+<p><span class="pill """ + _esc(outside_status.lower()) + """">""" + _esc(outside_status) + """</span></p>
+<p>""" + _esc(outside_text) + """</p>
+<details><summary>More data</summary>
+<h3>What we still do not know</h3><ul>""" + unknowns_html + """</ul>
+""" + (("<h3>Advanced risks</h3><ul>" + advanced_html + "</ul>") if advanced_html else "") + """
+""" + (("<h3>Raw flags</h3><ul>" + flags_html + "</ul>") if flags_html else "") + """
+<p><a href="/pro_json?mint=""" + _esc(mint) + """">Open raw JSON</a></p>
+</details></section>
+<p class="muted">Not financial advice. Even NO HARD FAIL FOUND does not mean safe. Always check yourself.</p>
+</main></body></html>"""
+
+
+def install(app, g=None):
+    import asyncio
+    from fastapi import Request
+    from fastapi.responses import HTMLResponse, JSONResponse
+
+    cur = app
+    for _ in range(10):
+        nxt = None
+        for attr in ("inner", "app", "_app", "wrapped", "_inner"):
+            try:
+                c = getattr(cur, attr, None)
+            except Exception:
+                c = None
+            if c is not None and c is not cur and hasattr(c, "router"):
+                nxt = c
+                break
+        if nxt is None:
+            break
+        cur = nxt
+    inner = cur
+    routes = getattr(getattr(inner, "router", inner), "routes", None)
+    if routes is None:
+        print("[v92] no routes")
+        return False
+
+    def _find(path):
+        for r in list(routes):
+            if getattr(r, "path", "") == path:
+                ep = getattr(r, "endpoint", None)
+                if ep is not None:
+                    return ep
+        return None
+
+    old_json = _find("/pro_json")
+    old_check = _find("/check")
+    print("[v92] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") != "/v92-health"]
+
+    async def _aw(v):
+        if asyncio.iscoroutine(v):
+            return await v
+        return v
+
+    def _call(ep, req, mint):
+        if ep is None:
+            return {"_err": "endpoint not found"}
+        try:
+            params = inspect.signature(ep).parameters
+        except Exception:
+            params = {}
+        kwargs = {}
+        if "mint" in params:
+            kwargs["mint"] = mint
+        if "request" in params:
+            kwargs["request"] = req
+        if "req" in params:
+            kwargs["req"] = req
+        if "token" in params:
+            kwargs["token"] = ""
+        try:
+            if kwargs:
+                return ep(**kwargs)
+            if len(params) == 0:
+                return ep()
+            return ep(req)
+        except Exception as e:
+            return {"_err": type(e).__name__ + ": " + str(e)[:160]}
+
+    def _body_json(resp):
+        if isinstance(resp, dict):
+            return resp
+        try:
+            body = getattr(resp, "body", None)
+            if body is None:
+                return None
+            txt = body.decode(errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+            data = json.loads(txt)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _mint_of(request):
+        qp = dict(getattr(request, "query_params", {}) or {})
+        return (qp.get("mint") or "").strip()
+
+    async def _health(request: Request):
+        return JSONResponse({
+            "status": "ok",
+            "version": VERSION,
+            "v92": True,
+            "fixes": [
+                "plain_english_result_page",
+                "plain_english_json_summary",
+                "holder_conflict_unknown",
+                "split_buy_and_holding_actions",
+                "unknown_never_green",
+            ],
+        })
+
+    async def _json_delegate(ep, request, route_name):
+        mint = _mint_of(request)
+        if not mint:
+            return JSONResponse({"error": "need mint"}, status_code=400)
+        raw = _call(ep, request, mint)
+        raw = await _aw(raw)
+        if isinstance(raw, dict) and "_err" in raw:
+            print("[v92] " + route_name + " upstream error: " + str(raw.get("_err")))
+            return JSONResponse(
+                {"error": "upstream_error", "route": route_name, "retryable": True, "version": VERSION},
+                status_code=503,
+            )
+        data = _body_json(raw)
+        if data is None:
+            return raw
+        out = dict(data)
+        out["plain_english"] = plain_summary(out)
+        out["ui_version"] = VERSION
+        return JSONResponse(out, status_code=getattr(raw, "status_code", 200) or 200)
+
+    async def _pro_json_new(request: Request):
+        return await _json_delegate(old_json, request, "/pro_json")
+
+    async def _check_new(request: Request):
+        return await _json_delegate(old_check, request, "/check")
+
+    async def _pro_new(request: Request):
+        mint = _mint_of(request)
+        if not mint:
+            return HTMLResponse("<h3>Need mint</h3>", status_code=400)
+        raw = _call(old_json, request, mint)
+        raw = await _aw(raw)
+        if isinstance(raw, dict) and "_err" in raw:
+            data = {"mint": mint, "verdict": "unverified", "status": "source_error", "why": str(raw.get("_err"))}
+            return HTMLResponse(_render(data, mint), status_code=503)
+        data = _body_json(raw)
+        if data is None:
+            return HTMLResponse("<h3>Cannot read token data yet. Try again.</h3>", status_code=503)
+        status = getattr(raw, "status_code", 200) or 200
+        return HTMLResponse(_render(data, mint), status_code=status)
+
+    n0 = len(routes)
+    inner.add_api_route("/v92-health", _health, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/pro", _pro_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/simple", _pro_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/pro_json", _pro_json_new, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/check", _check_new, methods=["GET"], include_in_schema=False)
+    added = len(routes) - n0
+    new = routes[-added:]
+    del routes[-added:]
+    routes[0:0] = new
+    print("[v92] installed " + str(added) + " routes PLAIN-ENGLISH")
+    return True
+
+
+__all__ = ["install", "VERSION", "plain_summary"]
