@@ -1,14 +1,15 @@
-# TVibe V92.3 - Plain-English result layer + ASGI intercept. Build 2026-12-21b.
-# Rename this file to outcome_v92.py on GitHub.
+# TVibe V94 landing + share layer. Plain-English result layer + ASGI intercept.
+# Rename this file to outcome_v92.py on GitHub for install compatibility.
 # Install AFTER outcome_v91:
 #     import outcome_v92
 #     outcome_v92.install(app)
 import html
 import inspect
 import json
+import urllib.parse
 from datetime import datetime, timezone
 
-VERSION = "V92.3"
+VERSION = "V94"
 
 
 def _num(v):
@@ -515,7 +516,16 @@ _CSS = (
     "details{margin-top:12px}summary{cursor:pointer;font-weight:800;padding:8px 0}"
     "code{background:#f2ead8;padding:2px 5px;border-radius:5px}"
     "button{border:1px solid #d8c9a8;background:#fff;border-radius:999px;padding:5px 10px;cursor:pointer}"
-    "@media(max-width:560px){.metrics{grid-template-columns:repeat(2,1fr)}.answers{grid-template-columns:1fr}.hero h1{font-size:34px}}"
+    ".check-form{display:flex;gap:8px;margin:18px 0 10px;text-align:left}"
+    ".check-form input[type=text]{flex:1;min-width:0;width:100%;border:1px solid #d8c9a8;border-radius:12px;background:#fff;padding:14px;font-size:16px;color:#171717}"
+    ".primary-button{display:inline-block;border:1px solid #9a6700;background:#9a6700;color:#fff;border-radius:12px;padding:14px 18px;font-size:16px;font-weight:800;cursor:pointer;text-decoration:none;text-align:center}"
+    ".example-links{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:10px 0 4px}"
+    ".example-links a{border:1px solid #d8c9a8;background:#fff;border-radius:999px;padding:7px 12px;color:#171717;text-decoration:none;font-weight:700;font-size:14px}"
+    ".share-textarea{width:100%;min-height:96px;border:1px solid #d8c9a8;border-radius:12px;background:#fff;padding:12px;font:inherit;font-size:15px;line-height:1.45;color:#171717;resize:vertical}"
+    ".share-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}"
+    ".share-actions .primary-button{padding:11px 16px;font-size:15px}"
+    ".nav-link{display:inline-block;margin:8px 0;color:#9a6700;font-weight:800;text-decoration:none}"
+    "@media(max-width:560px){.metrics{grid-template-columns:repeat(2,1fr)}.answers{grid-template-columns:1fr}.hero h1{font-size:34px}.check-form{flex-direction:column}.check-form .primary-button{width:100%}.share-actions .primary-button{flex:1}}"
 )
 
 
@@ -523,10 +533,74 @@ def _page_open(symbol):
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="description" content="Plain-English Solana token risk checks. Unknown is never green.">'
+        '<meta property="og:title" content="TVibe Check Before You Buy">'
+        '<meta property="og:description" content="Plain-English Solana token risk checks. Unknown is never green.">'
+        '<meta property="og:type" content="website">'
+        '<meta name="twitter:card" content="summary">'
+        '<meta name="twitter:title" content="TVibe Check Before You Buy">'
+        '<meta name="twitter:description" content="Plain-English Solana token risk checks. Unknown is never green.">'
         "<title>" + _esc(symbol) + " - TVibe Check</title>"
         "<style>" + _CSS + "</style></head><body><main>"
         '<div class="brand">TVIBE CHECK BEFORE YOU BUY</div>'
     )
+
+
+def _share_section(share_text):
+    x_url = "https://twitter.com/intent/tweet?text=" + urllib.parse.quote(share_text)
+    copy_js = (
+        "(function(b){var t=document.getElementById('share-text');"
+        "if(navigator.clipboard&&navigator.clipboard.writeText){"
+        "navigator.clipboard.writeText(t.value).then(function(){b.textContent='Copied';})"
+        ".catch(function(){t.focus();t.select();});"
+        "}else{t.focus();t.select();}})(this)"
+    )
+    return (
+        '<section class="card"><h2>Share this check</h2>'
+        '<textarea id="share-text" class="share-textarea" readonly>' + _esc(share_text) + "</textarea>"
+        '<div class="share-actions">'
+        '<button type="button" class="primary-button" onclick="' + _esc(copy_js) + '">Copy summary</button>'
+        '<a class="primary-button" href="' + _esc(x_url) + '" target="_blank" rel="noopener">Share on X</a>'
+        "</div></section>"
+    )
+
+
+def _landing_html():
+    parts = [
+        _page_open("Check a token"),
+        '<section class="card hero">',
+        "<h1>Check before you buy.</h1>",
+        "<p>Plain-English Solana token risk checks. Unknown is never green.</p>",
+        '<form class="check-form" method="GET" action="/pro">',
+        '<input type="text" name="mint" required placeholder="Paste Solana mint address" autocomplete="off" spellcheck="false">',
+        '<button type="submit" class="primary-button">Check token</button>',
+        "</form>",
+        '<div class="example-links">',
+        '<a href="/pro?mint=DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263">Example: BONK</a>',
+        '<a href="/pro?mint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v">Example: USDC</a>',
+        "</div>",
+        "</section>",
+        '<section class="card"><h2>Five checks</h2><ul>',
+        "<li><b>Market heat</b> - Is it too new or overheated?</li>",
+        "<li><b>Whale control</b> - Can one wallet dump on you?</li>",
+        "<li><b>Liquidity lock</b> - Can the liquidity be pulled?</li>",
+        "<li><b>Creator</b> - Who made it and how much do they hold?</li>",
+        "<li><b>Mint / freeze controls</b> - Can the team mint more or freeze wallets?</li>",
+        "</ul>",
+        "<p><b>Can you exit?</b> TVibe also checks whether a sell route was found. A tiny test quote does not prove a larger position can exit at the same cost.</p>",
+        "</section>",
+        '<section class="card"><h2>Measured proof</h2>',
+        "<p>5,237 resolved checks on TVibe-checked tokens: OK 73.42%, CAUTION 81.91%, AVOID 95.03%.</p>",
+        '<p class="muted">Measured outcomes on TVibe-checked tokens only. This is not a promise or a probability for the next token.</p>',
+        "</section>",
+        '<section class="card"><h2>Want help setting up your checks?</h2>',
+        '<p>$9 Risk Setup Session. <a href="https://x.com/realTVibe" target="_blank" rel="noopener">DM SETUP on X</a>.</p>',
+        '<p class="muted">For agents: MCP <a href="https://signal-api-24q4.onrender.com/mcp">https://signal-api-24q4.onrender.com/mcp</a></p>',
+        "</section>",
+        '<p class="muted">Not financial advice. Even NO HARD FAIL FOUND does not mean safe. Always check yourself.</p>',
+        "</main></body></html>",
+    ]
+    return "".join(parts)
 
 
 def _mint_line(mint, short_mint):
@@ -548,6 +622,13 @@ def _render_stable(data, mint):
     checked = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     short_mint = (mint[:6] + "..." + mint[-6:]) if len(mint) > 14 else mint
     reasons_html = "".join("<li>" + _esc(x) + "</li>" for x in summary["top_reasons"])
+    share_text = (
+        str(symbol) + ": STABLECOIN - NOT SCORED. "
+        "Mint and freeze controls are issuer-managed by design; "
+        "depeg and reserve risk are separate and not scored here. "
+        "Unknown is never green. Check before you buy: "
+        "https://signal-api-24q4.onrender.com/pro?mint=" + mint
+    )
     parts = [
         _page_open(symbol),
         '<section class="card hero stable">',
@@ -570,6 +651,8 @@ def _render_stable(data, mint):
         '<section class="card"><h2>Why</h2><ul>' + reasons_html + "</ul>",
         '<p class="muted">Confidence: High - Stablecoin identity matched by exact mint.</p>',
         '<p><a href="/pro_json?mint=' + _esc(mint) + '">Open raw JSON</a></p></section>',
+        _share_section(share_text),
+        '<p><a class="nav-link" href="/home">Check another token</a></p>',
         '<p class="muted">Not financial advice. Not scored does not mean risk-free.</p>',
         "</main></body></html>",
     ]
@@ -621,6 +704,13 @@ def _render(data, mint):
         confidence_line += " - " + summary["confidence_note"]
 
     risk_text = "Not scored" if risk is None else format(risk, ".0f") + "/100"
+    share_text = str(symbol) + ": " + summary["headline"] + ", risk " + risk_text + ". "
+    if summary["top_reasons"]:
+        share_text += str(summary["top_reasons"][0]) + " "
+    share_text += (
+        "Unknown is never green. Check before you buy: "
+        "https://signal-api-24q4.onrender.com/pro?mint=" + mint
+    )
     token_line = '<div class="token"><b>' + _esc(symbol) + "</b>"
     if name and name != symbol:
         token_line += " - " + _esc(name)
@@ -650,6 +740,7 @@ def _render(data, mint):
         "</section>",
         '<section class="card"><h2>Why</h2><ul>' + reasons_html + "</ul>",
         '<p class="muted">Confidence: ' + _esc(confidence_line) + "</p></section>",
+        _share_section(share_text),
         '<section class="card"><h2>Five checks</h2>' + rows_html + "</section>",
         '<section class="card"><h2>Can you exit?</h2>',
         '<p><span class="pill ' + _esc(exit_status.lower()) + '">' + _esc(exit_status) + "</span></p>",
@@ -667,6 +758,7 @@ def _render(data, mint):
     parts.extend([
         '<p><a href="/pro_json?mint=' + _esc(mint) + '">Open raw JSON</a></p>',
         "</details></section>",
+        '<p><a class="nav-link" href="/home">Check another token</a></p>',
         '<p class="muted">Not financial advice. Even NO HARD FAIL FOUND does not mean safe. Always check yourself.</p>',
         "</main></body></html>",
     ])
@@ -695,7 +787,7 @@ def install(app, g=None):
     inner = cur
     routes = getattr(getattr(inner, "router", inner), "routes", None)
     if routes is None:
-        print("[v92] no routes")
+        print("[v94] no routes")
         return False
 
     def _find(path):
@@ -708,8 +800,8 @@ def install(app, g=None):
 
     old_json = _find("/pro_json")
     old_check = _find("/check")
-    print("[v92] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
-    routes[:] = [r for r in list(routes) if getattr(r, "path", "") != "/v92-health"]
+    print("[v94] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/home", "/start")]
 
     async def _aw(v):
         if asyncio.iscoroutine(v):
@@ -763,6 +855,7 @@ def install(app, g=None):
             "status": "ok",
             "version": VERSION,
             "v92": True,
+            "v94": True,
             "fixes": [
                 "plain_english_result_page",
                 "plain_english_json_summary",
@@ -773,8 +866,14 @@ def install(app, g=None):
                 "authority_unknown_not_renounced",
                 "exit_tiny_quote_watch",
                 "display_accuracy_polish",
+                "landing_check_entry",
+                "share_copy_summary",
+                "example_checks",
             ],
         })
+
+    async def _landing(request: Request):
+        return HTMLResponse(_landing_html())
 
     async def _json_delegate(ep, request, route_name):
         mint = _mint_of(request)
@@ -783,7 +882,7 @@ def install(app, g=None):
         raw = _call(ep, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
-            print("[v92] " + route_name + " upstream error: " + str(raw.get("_err")))
+            print("[v94] " + route_name + " upstream error: " + str(raw.get("_err")))
             return JSONResponse(
                 {"error": "upstream_error", "route": route_name, "retryable": True, "version": VERSION},
                 status_code=503,
@@ -805,7 +904,7 @@ def install(app, g=None):
     async def _pro_new(request: Request):
         mint = _mint_of(request)
         if not mint:
-            return HTMLResponse("<h3>Need mint</h3>", status_code=400)
+            return HTMLResponse(_landing_html(), status_code=200)
         raw = _call(old_json, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
@@ -818,10 +917,14 @@ def install(app, g=None):
         return HTMLResponse(_render(data, mint), status_code=status)
 
     # V92.2: route registration alone proved unreliable live (installed log,
-    # but /v92-health returned plain Not Found). Intercept the 5 paths at
+    # but /v92-health returned plain Not Found). Intercept the paths at
     # ASGI level on the OUTER app object install() was handed, so the paths
     # are served regardless of which inner router owns the old routes.
+    # V94: /home and /start are landing. /check stays JSON, never landing.
     _handlers = {
+        "/home": _landing,
+        "/start": _landing,
+        "/v94-health": _health,
         "/v92-health": _health,
         "/pro": _pro_new,
         "/simple": _pro_new,
@@ -854,9 +957,12 @@ def install(app, g=None):
             app.add_middleware(_V92ASGI)
             mode = "middleware"
     except Exception as e:
-        print("[v92] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
+        print("[v94] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
 
     n0 = len(routes)
+    inner.add_api_route("/home", _landing, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/start", _landing, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/v94-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v92-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/pro", _pro_new, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/simple", _pro_new, methods=["GET"], include_in_schema=False)
@@ -866,7 +972,7 @@ def install(app, g=None):
     new = routes[-added:]
     del routes[-added:]
     routes[0:0] = new
-    print("[v92] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH")
+    print("[v94] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE")
     return True
 
 
