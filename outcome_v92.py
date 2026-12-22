@@ -1,4 +1,4 @@
-# TVibe V94 landing + share layer. Plain-English result layer + ASGI intercept.
+# TVibe V95 measurement + input guard layer. Plain-English result layer + ASGI intercept.
 # Rename this file to outcome_v92.py on GitHub for install compatibility.
 # Install AFTER outcome_v91:
 #     import outcome_v92
@@ -6,10 +6,30 @@
 import html
 import inspect
 import json
+import re
 import urllib.parse
 from datetime import datetime, timezone
 
-VERSION = "V94"
+VERSION = "V95"
+
+# V95 measurement: counts only, no IP/user data. Unknown names ignored.
+_EVENTS = {
+    "landing_view": 0,
+    "pro_view": 0,
+    "copy_summary": 0,
+    "share_x": 0,
+    "example_click": 0,
+    "invalid_mint": 0,
+}
+
+
+def _event(name):
+    if name in _EVENTS:
+        _EVENTS[name] += 1
+
+
+def _valid_mint(mint):
+    return bool(mint and re.fullmatch(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$", str(mint).strip()))
 
 
 def _num(v):
@@ -550,34 +570,42 @@ def _share_section(share_text):
     x_url = "https://twitter.com/intent/tweet?text=" + urllib.parse.quote(share_text)
     copy_js = (
         "(function(b){var t=document.getElementById('share-text');"
+        "fetch('/tvibe-event?name=copy_summary',{method:'POST',keepalive:true}).catch(function(){});"
         "if(navigator.clipboard&&navigator.clipboard.writeText){"
         "navigator.clipboard.writeText(t.value).then(function(){b.textContent='Copied';})"
         ".catch(function(){t.focus();t.select();});"
         "}else{t.focus();t.select();}})(this)"
     )
+    share_x_js = "fetch('/tvibe-event?name=share_x',{method:'POST',keepalive:true}).catch(function(){});"
     return (
         '<section class="card"><h2>Share this check</h2>'
         '<textarea id="share-text" class="share-textarea" readonly>' + _esc(share_text) + "</textarea>"
         '<div class="share-actions">'
         '<button type="button" class="primary-button" onclick="' + _esc(copy_js) + '">Copy summary</button>'
-        '<a class="primary-button" href="' + _esc(x_url) + '" target="_blank" rel="noopener">Share on X</a>'
+        '<a class="primary-button" href="' + _esc(x_url) + '" target="_blank" rel="noopener" onclick="' + _esc(share_x_js) + '">Share on X</a>'
         "</div></section>"
     )
 
 
-def _landing_html():
-    parts = [
-        _page_open("Check a token"),
+def _landing_html(error=""):
+    parts = [_page_open("Check a token")]
+    if error:
+        parts.append(
+            '<section class="card"><p><b>' + _esc(error) + "</b></p></section>"
+        )
+    parts.extend([
         '<section class="card hero">',
         "<h1>Check before you buy.</h1>",
         "<p>Plain-English Solana token risk checks. Unknown is never green.</p>",
         '<form class="check-form" method="GET" action="/pro">',
         '<input type="text" name="mint" required placeholder="Paste Solana mint address" autocomplete="off" spellcheck="false">',
+        '<input type="hidden" name="ref" id="ref-field" value="">',
         '<button type="submit" class="primary-button">Check token</button>',
         "</form>",
+        "<script>(function(){var p=new URLSearchParams(window.location.search);var r=p.get('ref')||p.get('utm_source')||'';var f=document.getElementById('ref-field');if(f&&r){f.value=r;}})();</script>",
         '<div class="example-links">',
-        '<a href="/pro?mint=DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263">Example: BONK</a>',
-        '<a href="/pro?mint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v">Example: USDC</a>',
+        "<a href=\"/pro?mint=DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263&ref=example_bonk\" onclick=\"fetch('/tvibe-event?name=example_click',{method:'POST',keepalive:true}).catch(function(){});\">Example: BONK</a>",
+        "<a href=\"/pro?mint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&ref=example_usdc\" onclick=\"fetch('/tvibe-event?name=example_click',{method:'POST',keepalive:true}).catch(function(){});\">Example: USDC</a>",
         "</div>",
         "</section>",
         '<section class="card"><h2>Five checks</h2><ul>',
@@ -599,7 +627,7 @@ def _landing_html():
         "</section>",
         '<p class="muted">Not financial advice. Even NO HARD FAIL FOUND does not mean safe. Always check yourself.</p>',
         "</main></body></html>",
-    ]
+    ])
     return "".join(parts)
 
 
@@ -627,7 +655,7 @@ def _render_stable(data, mint):
         "Mint and freeze controls are issuer-managed by design; "
         "depeg and reserve risk are separate and not scored here. "
         "Unknown is never green. Check before you buy: "
-        "https://signal-api-24q4.onrender.com/pro?mint=" + mint
+        "https://signal-api-24q4.onrender.com/pro?mint=" + mint + "&ref=share"
     )
     parts = [
         _page_open(symbol),
@@ -652,7 +680,7 @@ def _render_stable(data, mint):
         '<p class="muted">Confidence: High - Stablecoin identity matched by exact mint.</p>',
         '<p><a href="/pro_json?mint=' + _esc(mint) + '">Open raw JSON</a></p></section>',
         _share_section(share_text),
-        '<p><a class="nav-link" href="/home">Check another token</a></p>',
+        '<p><a class="nav-link" href="/home?ref=again">Check another token</a></p>',
         '<p class="muted">Not financial advice. Not scored does not mean risk-free.</p>',
         "</main></body></html>",
     ]
@@ -709,7 +737,7 @@ def _render(data, mint):
         share_text += str(summary["top_reasons"][0]) + " "
     share_text += (
         "Unknown is never green. Check before you buy: "
-        "https://signal-api-24q4.onrender.com/pro?mint=" + mint
+        "https://signal-api-24q4.onrender.com/pro?mint=" + mint + "&ref=share"
     )
     token_line = '<div class="token"><b>' + _esc(symbol) + "</b>"
     if name and name != symbol:
@@ -758,7 +786,7 @@ def _render(data, mint):
     parts.extend([
         '<p><a href="/pro_json?mint=' + _esc(mint) + '">Open raw JSON</a></p>',
         "</details></section>",
-        '<p><a class="nav-link" href="/home">Check another token</a></p>',
+        '<p><a class="nav-link" href="/home?ref=again">Check another token</a></p>',
         '<p class="muted">Not financial advice. Even NO HARD FAIL FOUND does not mean safe. Always check yourself.</p>',
         "</main></body></html>",
     ])
@@ -787,7 +815,7 @@ def install(app, g=None):
     inner = cur
     routes = getattr(getattr(inner, "router", inner), "routes", None)
     if routes is None:
-        print("[v94] no routes")
+        print("[v95] no routes")
         return False
 
     def _find(path):
@@ -800,8 +828,8 @@ def install(app, g=None):
 
     old_json = _find("/pro_json")
     old_check = _find("/check")
-    print("[v94] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
-    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/home", "/start")]
+    print("[v95] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/v95-health", "/tvibe-event", "/tvibe-events", "/home", "/start")]
 
     async def _aw(v):
         if asyncio.iscoroutine(v):
@@ -850,12 +878,25 @@ def install(app, g=None):
         qp = dict(getattr(request, "query_params", {}) or {})
         return (qp.get("mint") or "").strip()
 
+    def _error_json(code, message, status, retryable, route=None):
+        payload = {
+            "error": code,
+            "error_code": code,
+            "message": message,
+            "retryable": retryable,
+            "version": VERSION,
+        }
+        if route:
+            payload["route"] = route
+        return JSONResponse(payload, status_code=status)
+
     async def _health(request: Request):
         return JSONResponse({
             "status": "ok",
             "version": VERSION,
             "v92": True,
             "v94": True,
+            "v95": True,
             "fixes": [
                 "plain_english_result_page",
                 "plain_english_json_summary",
@@ -869,23 +910,43 @@ def install(app, g=None):
                 "landing_check_entry",
                 "share_copy_summary",
                 "example_checks",
+                "event_counters",
+                "invalid_mint_guard",
+                "normalized_json_errors",
+                "ref_attribution",
             ],
         })
 
     async def _landing(request: Request):
+        _event("landing_view")
         return HTMLResponse(_landing_html())
+
+    async def _event_endpoint(request: Request):
+        qp = dict(getattr(request, "query_params", {}) or {})
+        name = (qp.get("name") or "").strip()
+        _event(name)
+        return JSONResponse({"ok": True, "event": name})
+
+    async def _events_endpoint(request: Request):
+        return JSONResponse({"version": VERSION, "since_boot": True, "events": dict(_EVENTS)})
 
     async def _json_delegate(ep, request, route_name):
         mint = _mint_of(request)
         if not mint:
-            return JSONResponse({"error": "need mint"}, status_code=400)
+            return _error_json("need_mint", "Mint is required.", 400, False)
+        if not _valid_mint(mint):
+            _event("invalid_mint")
+            return _error_json("invalid_mint", "Mint must be a Solana base58 address.", 400, False)
         raw = _call(ep, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
-            print("[v94] " + route_name + " upstream error: " + str(raw.get("_err")))
-            return JSONResponse(
-                {"error": "upstream_error", "route": route_name, "retryable": True, "version": VERSION},
-                status_code=503,
+            print("[v95] " + route_name + " upstream error: " + str(raw.get("_err")))
+            return _error_json(
+                "upstream_error",
+                "Token data source failed. Try again.",
+                503,
+                True,
+                route=route_name,
             )
         data = _body_json(raw)
         if data is None:
@@ -905,6 +966,12 @@ def install(app, g=None):
         mint = _mint_of(request)
         if not mint:
             return HTMLResponse(_landing_html(), status_code=200)
+        if not _valid_mint(mint):
+            _event("invalid_mint")
+            return HTMLResponse(
+                _landing_html("Invalid mint address. Paste a Solana mint and try again."),
+                status_code=400,
+            )
         raw = _call(old_json, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
@@ -913,6 +980,7 @@ def install(app, g=None):
         data = _body_json(raw)
         if data is None:
             return HTMLResponse("<h3>Cannot read token data yet. Try again.</h3>", status_code=503)
+        _event("pro_view")
         status = getattr(raw, "status_code", 200) or 200
         return HTMLResponse(_render(data, mint), status_code=status)
 
@@ -920,12 +988,14 @@ def install(app, g=None):
     # but /v92-health returned plain Not Found). Intercept the paths at
     # ASGI level on the OUTER app object install() was handed, so the paths
     # are served regardless of which inner router owns the old routes.
-    # V94: /home and /start are landing. /check stays JSON, never landing.
+    # V95: /home and /start are landing. /check stays JSON, never landing.
     _handlers = {
         "/home": _landing,
         "/start": _landing,
+        "/v95-health": _health,
         "/v94-health": _health,
         "/v92-health": _health,
+        "/tvibe-events": _events_endpoint,
         "/pro": _pro_new,
         "/simple": _pro_new,
         "/pro_json": _pro_json_new,
@@ -945,6 +1015,11 @@ def install(app, g=None):
                     resp = await handler(req)
                     await resp(scope, receive, send)
                     return
+            if scope.get("type") == "http" and scope.get("method") == "POST" and (scope.get("path") or "") == "/tvibe-event":
+                req = Request(scope, receive=receive)
+                resp = await _event_endpoint(req)
+                await resp(scope, receive, send)
+                return
             await self.inner(scope, receive, send)
 
     mode = "route-only"
@@ -957,13 +1032,16 @@ def install(app, g=None):
             app.add_middleware(_V92ASGI)
             mode = "middleware"
     except Exception as e:
-        print("[v94] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
+        print("[v95] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
 
     n0 = len(routes)
     inner.add_api_route("/home", _landing, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/start", _landing, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/v95-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v94-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v92-health", _health, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/tvibe-event", _event_endpoint, methods=["POST"], include_in_schema=False)
+    inner.add_api_route("/tvibe-events", _events_endpoint, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/pro", _pro_new, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/simple", _pro_new, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/pro_json", _pro_json_new, methods=["GET"], include_in_schema=False)
@@ -972,7 +1050,7 @@ def install(app, g=None):
     new = routes[-added:]
     del routes[-added:]
     routes[0:0] = new
-    print("[v94] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE")
+    print("[v95] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE MEASUREMENT+INPUT-GUARD")
     return True
 
 
