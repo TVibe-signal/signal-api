@@ -1,4 +1,4 @@
-# TVibe V95 measurement + input guard layer. Plain-English result layer + ASGI intercept.
+# TVibe V96 stable-result + pair transparency + ref-split counters. Plain-English result layer + ASGI intercept.
 # Rename this file to outcome_v92.py on GitHub for install compatibility.
 # Install AFTER outcome_v91:
 #     import outcome_v92
@@ -7,10 +7,11 @@ import html
 import inspect
 import json
 import re
+import time
 import urllib.parse
 from datetime import datetime, timezone
 
-VERSION = "V95"
+VERSION = "V96"
 
 # V95 measurement: counts only, no IP/user data. Unknown names ignored.
 _EVENTS = {
@@ -21,11 +22,49 @@ _EVENTS = {
     "example_click": 0,
     "invalid_mint": 0,
 }
+_EVENTS_BY_REF = {}
+_RESULT_CACHE = {}
 
 
 def _event(name):
     if name in _EVENTS:
         _EVENTS[name] += 1
+
+
+def _clean_ref(value):
+    cleaned = re.sub(r"[^a-z0-9_-]", "", str(value or "").strip().lower())[:32]
+    return cleaned or "direct"
+
+
+def _event_ref(name, ref):
+    if name not in ("landing_view", "pro_view"):
+        return
+    cleaned = _clean_ref(ref)
+    if cleaned not in _EVENTS_BY_REF and len(_EVENTS_BY_REF) >= 50:
+        cleaned = "other"
+    bucket = _EVENTS_BY_REF.setdefault(cleaned, {})
+    bucket[name] = bucket.get(name, 0) + 1
+
+
+def _cache_get(mint):
+    entry = _RESULT_CACHE.get(mint)
+    if entry is None:
+        return None
+    expires_at, data, status = entry
+    if expires_at <= time.time():
+        _RESULT_CACHE.pop(mint, None)
+        return None
+    return dict(data), status
+
+
+def _cache_put(mint, data, status):
+    now = time.time()
+    for key in [k for k, v in _RESULT_CACHE.items() if v[0] <= now]:
+        _RESULT_CACHE.pop(key, None)
+    _RESULT_CACHE.pop(mint, None)
+    _RESULT_CACHE[mint] = (now + 120, dict(data), status)
+    while len(_RESULT_CACHE) > 200:
+        _RESULT_CACHE.pop(next(iter(_RESULT_CACHE)), None)
 
 
 def _valid_mint(mint):
@@ -56,6 +95,27 @@ def _is_stable(data):
 
 def _esc(v):
     return html.escape("" if v is None else str(v), quote=True)
+
+
+def _pair_line(data):
+    dex = (
+        data.get("dex")
+        or _d(data.get("lp_lock")).get("dex")
+        or _d(data.get("dexscreener")).get("dex")
+        or _d(data.get("dexscreener")).get("dex_id")
+    )
+    pair_count = _d(data.get("dexscreener")).get("pair_count")
+    if dex:
+        text = "Checked pair: " + str(dex) + "."
+    else:
+        text = "Checked pair DEX is unknown."
+    pair_count_num = _num(pair_count)
+    if pair_count_num is not None:
+        text += " DexScreener sees " + format(pair_count_num, ".0f") + " pairs."
+    elif pair_count:
+        text += " DexScreener sees " + str(pair_count) + " pairs."
+    text += " The score uses this checked pair; a different pair can move the score."
+    return text
 
 
 def _money(v):
@@ -570,7 +630,9 @@ def _share_section(share_text):
     x_url = "https://twitter.com/intent/tweet?text=" + urllib.parse.quote(share_text)
     copy_js = (
         "(function(b){var t=document.getElementById('share-text');"
-        "fetch('/tvibe-event?name=copy_summary',{method:'POST',keepalive:true}).catch(function(){});"
+        "if(navigator.sendBeacon){navigator.sendBeacon('/tvibe-event?name=copy_summary');}"
+        "else{fetch('/tvibe-event?name=copy_summary',{method:'POST',keepalive:true}).catch(function(){});}"
+        "b.textContent='Copied';"
         "if(navigator.clipboard&&navigator.clipboard.writeText){"
         "navigator.clipboard.writeText(t.value).then(function(){b.textContent='Copied';})"
         ".catch(function(){t.focus();t.select();});"
@@ -743,10 +805,13 @@ def _render(data, mint):
     if name and name != symbol:
         token_line += " - " + _esc(name)
     token_line += "</div>"
-    checked_line = '<p class="muted">Checked just now (' + _esc(checked) + ")"
-    if valid:
-        checked_line += " - valid about " + _esc(valid) + "s"
-    checked_line += ". Risk score ranks danger; it is not a probability.</p>"
+    if data.get("_tvibe_cache_hit"):
+        checked_line = '<p class="muted">Checked moments ago (' + _esc(checked) + ") - same result held for 120s so reloads do not flip the score. Risk score ranks danger; it is not a probability.</p>"
+    else:
+        checked_line = '<p class="muted">Checked just now (' + _esc(checked) + ")"
+        if valid:
+            checked_line += " - valid about " + _esc(valid) + "s"
+        checked_line += ". Risk score ranks danger; it is not a probability.</p>"
 
     parts = [
         _page_open(symbol),
@@ -761,6 +826,7 @@ def _render(data, mint):
         _metric(_age(data.get("age_h")), "Age"),
         "</div>",
         checked_line,
+        '<p class="muted">' + _esc(_pair_line(data)) + '</p>',
         "</section>",
         '<section class="answers">',
         '<div class="answer"><h2>If you have not bought</h2><p>' + _esc(summary["if_not_bought"]) + "</p></div>",
@@ -815,7 +881,7 @@ def install(app, g=None):
     inner = cur
     routes = getattr(getattr(inner, "router", inner), "routes", None)
     if routes is None:
-        print("[v95] no routes")
+        print("[v96] no routes")
         return False
 
     def _find(path):
@@ -828,8 +894,8 @@ def install(app, g=None):
 
     old_json = _find("/pro_json")
     old_check = _find("/check")
-    print("[v95] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
-    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/v95-health", "/tvibe-event", "/tvibe-events", "/home", "/start")]
+    print("[v96] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/v95-health", "/v96-health", "/tvibe-event", "/tvibe-events", "/home", "/start")]
 
     async def _aw(v):
         if asyncio.iscoroutine(v):
@@ -897,6 +963,7 @@ def install(app, g=None):
             "v92": True,
             "v94": True,
             "v95": True,
+            "v96": True,
             "fixes": [
                 "plain_english_result_page",
                 "plain_english_json_summary",
@@ -914,11 +981,18 @@ def install(app, g=None):
                 "invalid_mint_guard",
                 "normalized_json_errors",
                 "ref_attribution",
+                "result_cache_120s",
+                "checked_pair_transparency",
+                "ref_split_counters",
+                "copy_feedback_immediate",
             ],
         })
 
     async def _landing(request: Request):
+        qp = dict(getattr(request, "query_params", {}) or {})
+        ref = qp.get("ref") or qp.get("utm_source") or ""
         _event("landing_view")
+        _event_ref("landing_view", ref)
         return HTMLResponse(_landing_html())
 
     async def _event_endpoint(request: Request):
@@ -928,7 +1002,12 @@ def install(app, g=None):
         return JSONResponse({"ok": True, "event": name})
 
     async def _events_endpoint(request: Request):
-        return JSONResponse({"version": VERSION, "since_boot": True, "events": dict(_EVENTS)})
+        return JSONResponse({
+            "version": VERSION,
+            "since_boot": True,
+            "events": dict(_EVENTS),
+            "by_ref": {k: dict(v) for k, v in _EVENTS_BY_REF.items()},
+        })
 
     async def _json_delegate(ep, request, route_name):
         mint = _mint_of(request)
@@ -937,10 +1016,19 @@ def install(app, g=None):
         if not _valid_mint(mint):
             _event("invalid_mint")
             return _error_json("invalid_mint", "Mint must be a Solana base58 address.", 400, False)
+        cached = _cache_get(mint)
+        if cached is not None:
+            data, status = cached
+            data["_tvibe_cache_hit"] = True
+            out = dict(data)
+            out["plain_english"] = plain_summary(out)
+            out["ui_version"] = VERSION
+            out["cache"] = {"hit": True, "ttl_s": 120}
+            return JSONResponse(out, status_code=status)
         raw = _call(ep, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
-            print("[v95] " + route_name + " upstream error: " + str(raw.get("_err")))
+            print("[v96] " + route_name + " upstream error: " + str(raw.get("_err")))
             return _error_json(
                 "upstream_error",
                 "Token data source failed. Try again.",
@@ -951,10 +1039,13 @@ def install(app, g=None):
         data = _body_json(raw)
         if data is None:
             return raw
+        status = getattr(raw, "status_code", 200) or 200
+        _cache_put(mint, data, status)
         out = dict(data)
         out["plain_english"] = plain_summary(out)
         out["ui_version"] = VERSION
-        return JSONResponse(out, status_code=getattr(raw, "status_code", 200) or 200)
+        out["cache"] = {"hit": False, "ttl_s": 120}
+        return JSONResponse(out, status_code=status)
 
     async def _pro_json_new(request: Request):
         return await _json_delegate(old_json, request, "/pro_json")
@@ -964,6 +1055,8 @@ def install(app, g=None):
 
     async def _pro_new(request: Request):
         mint = _mint_of(request)
+        qp = dict(getattr(request, "query_params", {}) or {})
+        ref = qp.get("ref") or qp.get("utm_source") or ""
         if not mint:
             return HTMLResponse(_landing_html(), status_code=200)
         if not _valid_mint(mint):
@@ -972,6 +1065,13 @@ def install(app, g=None):
                 _landing_html("Invalid mint address. Paste a Solana mint and try again."),
                 status_code=400,
             )
+        cached = _cache_get(mint)
+        if cached is not None:
+            data, status = cached
+            data["_tvibe_cache_hit"] = True
+            _event("pro_view")
+            _event_ref("pro_view", ref)
+            return HTMLResponse(_render(data, mint), status_code=status)
         raw = _call(old_json, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
@@ -980,8 +1080,10 @@ def install(app, g=None):
         data = _body_json(raw)
         if data is None:
             return HTMLResponse("<h3>Cannot read token data yet. Try again.</h3>", status_code=503)
-        _event("pro_view")
         status = getattr(raw, "status_code", 200) or 200
+        _cache_put(mint, data, status)
+        _event("pro_view")
+        _event_ref("pro_view", ref)
         return HTMLResponse(_render(data, mint), status_code=status)
 
     # V92.2: route registration alone proved unreliable live (installed log,
@@ -992,6 +1094,7 @@ def install(app, g=None):
     _handlers = {
         "/home": _landing,
         "/start": _landing,
+        "/v96-health": _health,
         "/v95-health": _health,
         "/v94-health": _health,
         "/v92-health": _health,
@@ -1032,11 +1135,12 @@ def install(app, g=None):
             app.add_middleware(_V92ASGI)
             mode = "middleware"
     except Exception as e:
-        print("[v95] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
+        print("[v96] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
 
     n0 = len(routes)
     inner.add_api_route("/home", _landing, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/start", _landing, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/v96-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v95-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v94-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v92-health", _health, methods=["GET"], include_in_schema=False)
@@ -1050,7 +1154,7 @@ def install(app, g=None):
     new = routes[-added:]
     del routes[-added:]
     routes[0:0] = new
-    print("[v95] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE MEASUREMENT+INPUT-GUARD")
+    print("[v96] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE MEASUREMENT+INPUT-GUARD STABLE-RESULT+PAIR-TRANSPARENCY+REF-SPLIT")
     return True
 
 
