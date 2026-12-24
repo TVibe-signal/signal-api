@@ -1,4 +1,4 @@
-# TVibe V96 stable-result + pair transparency + ref-split counters. Plain-English result layer + ASGI intercept.
+# TVibe V97 dynamic share preview + measured-proof wording + best-pair transparency. Plain-English result layer + ASGI intercept.
 # Rename this file to outcome_v92.py on GitHub for install compatibility.
 # Install AFTER outcome_v91:
 #     import outcome_v92
@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 
-VERSION = "V96"
+VERSION = "V97"
 
 # V95 measurement: counts only, no IP/user data. Unknown names ignored.
 _EVENTS = {
@@ -114,6 +114,10 @@ def _pair_line(data):
         text += " DexScreener sees " + format(pair_count_num, ".0f") + " pairs."
     elif pair_count:
         text += " DexScreener sees " + str(pair_count) + " pairs."
+    dex_best_liq = _num(_d(data.get("dexscreener")).get("liquidity_usd"))
+    checked_liq = _num(data.get("liquidity_usd"))
+    if dex_best_liq is not None and (checked_liq is None or dex_best_liq > checked_liq * 1.2 or dex_best_liq < checked_liq * 0.8):
+        text += " DexScreener best-pair liquidity is " + _money(dex_best_liq) + "."
     text += " The score uses this checked pair; a different pair can move the score."
     return text
 
@@ -609,18 +613,23 @@ _CSS = (
 )
 
 
-def _page_open(symbol):
+def _page_open(symbol, title=None, description=None, url=None):
+    meta_title = title or "TVibe Check Before You Buy"
+    meta_description = description or "Plain-English Solana token risk checks. Unknown is never green."
+    page_title = title or (("" if symbol is None else str(symbol)) + " - TVibe Check")
+    og_url = '<meta property="og:url" content="' + _esc(url) + '">' if url else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<meta name="description" content="Plain-English Solana token risk checks. Unknown is never green.">'
-        '<meta property="og:title" content="TVibe Check Before You Buy">'
-        '<meta property="og:description" content="Plain-English Solana token risk checks. Unknown is never green.">'
+        '<meta name="description" content="' + _esc(meta_description) + '">'
+        '<meta property="og:title" content="' + _esc(meta_title) + '">'
+        '<meta property="og:description" content="' + _esc(meta_description) + '">'
         '<meta property="og:type" content="website">'
+        + og_url +
         '<meta name="twitter:card" content="summary">'
-        '<meta name="twitter:title" content="TVibe Check Before You Buy">'
-        '<meta name="twitter:description" content="Plain-English Solana token risk checks. Unknown is never green.">'
-        "<title>" + _esc(symbol) + " - TVibe Check</title>"
+        '<meta name="twitter:title" content="' + _esc(meta_title) + '">'
+        '<meta name="twitter:description" content="' + _esc(meta_description) + '">'
+        "<title>" + _esc(page_title) + "</title>"
         "<style>" + _CSS + "</style></head><body><main>"
         '<div class="brand">TVIBE CHECK BEFORE YOU BUY</div>'
     )
@@ -680,8 +689,8 @@ def _landing_html(error=""):
         "<p><b>Can you exit?</b> TVibe also checks whether a sell route was found. A tiny test quote does not prove a larger position can exit at the same cost.</p>",
         "</section>",
         '<section class="card"><h2>Measured proof</h2>',
-        "<p>5,237 resolved checks on TVibe-checked tokens: OK 73.42%, CAUTION 81.91%, AVOID 95.03%.</p>",
-        '<p class="muted">Measured outcomes on TVibe-checked tokens only. This is not a promise or a probability for the next token.</p>',
+        "<p>Bad-outcome rate in 5,237 resolved TVibe-checked tokens: OK group 73.42% (n=523), CAUTION 81.91% (n=3,769), AVOID 95.03% (n=945).</p>",
+        '<p class="muted">Checked tokens are already risky, so the base rate is high. Measured outcomes on TVibe-checked tokens only. This is not a promise or a probability for the next token.</p>',
         "</section>",
         '<section class="card"><h2>Want help setting up your checks?</h2>',
         '<p>$9 Risk Setup Session. <a href="https://x.com/realTVibe" target="_blank" rel="noopener">DM SETUP on X</a>.</p>',
@@ -720,7 +729,12 @@ def _render_stable(data, mint):
         "https://signal-api-24q4.onrender.com/pro?mint=" + mint + "&ref=share"
     )
     parts = [
-        _page_open(symbol),
+        _page_open(
+            symbol,
+            title=str(symbol) + ": STABLECOIN - NOT SCORED | TVibe",
+            description="Stablecoin identity matched by exact mint. Issuer, reserve and depeg risk are not scored here. Unknown is never green.",
+            url="https://signal-api-24q4.onrender.com/pro?mint=" + mint + "&ref=share",
+        ),
         '<section class="card hero stable">',
         '<div class="token"><b>' + _esc(symbol) + "</b></div>",
         "<h1>STABLECOIN - NOT SCORED</h1>",
@@ -801,6 +815,13 @@ def _render(data, mint):
         "Unknown is never green. Check before you buy: "
         "https://signal-api-24q4.onrender.com/pro?mint=" + mint + "&ref=share"
     )
+    meta_title = str(symbol) + ": " + summary["headline"] + ", risk " + risk_text + " | TVibe"
+    if summary["top_reasons"]:
+        meta_description = str(summary["top_reasons"][0]) + " Unknown is never green. Check before you buy."
+    else:
+        meta_description = summary["headline"] + ", risk " + risk_text + ". Unknown is never green. Check before you buy."
+    if len(meta_description) > 200:
+        meta_description = meta_description[:197].rstrip() + "..."
     token_line = '<div class="token"><b>' + _esc(symbol) + "</b>"
     if name and name != symbol:
         token_line += " - " + _esc(name)
@@ -814,7 +835,12 @@ def _render(data, mint):
         checked_line += ". Risk score ranks danger; it is not a probability.</p>"
 
     parts = [
-        _page_open(symbol),
+        _page_open(
+            symbol,
+            title=meta_title,
+            description=meta_description,
+            url="https://signal-api-24q4.onrender.com/pro?mint=" + mint + "&ref=share",
+        ),
         '<section class="card hero ' + _esc(summary["tone"]) + '">',
         token_line,
         "<h1>" + _esc(summary["headline"]) + "</h1>",
@@ -881,7 +907,7 @@ def install(app, g=None):
     inner = cur
     routes = getattr(getattr(inner, "router", inner), "routes", None)
     if routes is None:
-        print("[v96] no routes")
+        print("[v97] no routes")
         return False
 
     def _find(path):
@@ -894,8 +920,8 @@ def install(app, g=None):
 
     old_json = _find("/pro_json")
     old_check = _find("/check")
-    print("[v96] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
-    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/v95-health", "/v96-health", "/tvibe-event", "/tvibe-events", "/home", "/start")]
+    print("[v97] old_json=" + str(old_json is not None) + " old_check=" + str(old_check is not None))
+    routes[:] = [r for r in list(routes) if getattr(r, "path", "") not in ("/v92-health", "/v94-health", "/v95-health", "/v96-health", "/v97-health", "/tvibe-event", "/tvibe-events", "/home", "/start")]
 
     async def _aw(v):
         if asyncio.iscoroutine(v):
@@ -964,6 +990,7 @@ def install(app, g=None):
             "v94": True,
             "v95": True,
             "v96": True,
+            "v97": True,
             "fixes": [
                 "plain_english_result_page",
                 "plain_english_json_summary",
@@ -985,6 +1012,9 @@ def install(app, g=None):
                 "checked_pair_transparency",
                 "ref_split_counters",
                 "copy_feedback_immediate",
+                "dynamic_share_preview",
+                "measured_proof_wording",
+                "best_pair_transparency",
             ],
         })
 
@@ -1028,7 +1058,7 @@ def install(app, g=None):
         raw = _call(ep, request, mint)
         raw = await _aw(raw)
         if isinstance(raw, dict) and "_err" in raw:
-            print("[v96] " + route_name + " upstream error: " + str(raw.get("_err")))
+            print("[v97] " + route_name + " upstream error: " + str(raw.get("_err")))
             return _error_json(
                 "upstream_error",
                 "Token data source failed. Try again.",
@@ -1094,6 +1124,7 @@ def install(app, g=None):
     _handlers = {
         "/home": _landing,
         "/start": _landing,
+        "/v97-health": _health,
         "/v96-health": _health,
         "/v95-health": _health,
         "/v94-health": _health,
@@ -1135,11 +1166,12 @@ def install(app, g=None):
             app.add_middleware(_V92ASGI)
             mode = "middleware"
     except Exception as e:
-        print("[v96] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
+        print("[v97] ASGI intercept failed: " + type(e).__name__ + ": " + str(e)[:160])
 
     n0 = len(routes)
     inner.add_api_route("/home", _landing, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/start", _landing, methods=["GET"], include_in_schema=False)
+    inner.add_api_route("/v97-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v96-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v95-health", _health, methods=["GET"], include_in_schema=False)
     inner.add_api_route("/v94-health", _health, methods=["GET"], include_in_schema=False)
@@ -1154,7 +1186,7 @@ def install(app, g=None):
     new = routes[-added:]
     del routes[-added:]
     routes[0:0] = new
-    print("[v96] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE MEASUREMENT+INPUT-GUARD STABLE-RESULT+PAIR-TRANSPARENCY+REF-SPLIT")
+    print("[v97] installed ASGI intercept mode=" + mode + " app=" + type(app).__name__ + " inner=" + type(inner).__name__ + " routes=" + str(added) + " PLAIN-ENGLISH LANDING+SHARE MEASUREMENT+INPUT-GUARD STABLE-RESULT+PAIR-TRANSPARENCY+REF-SPLIT+DYNAMIC-SHARE-PREVIEW+MEASURED-PROOF-WORDING+BEST-PAIR-TRANSPARENCY")
     return True
 
 
