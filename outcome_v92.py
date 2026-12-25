@@ -1,4 +1,29 @@
 # ============================================================
+# TVibe RESCUE HEADER - paste at the VERY TOP of outcome_v92.py
+# Reason: the V97 base part of the file is missing, so the V100
+# patch cannot find the original install() and the whole module
+# fails with: name 'install' is not defined
+# This header restores a minimal base install() plus the imports
+# V100 relies on (json, time, urllib.parse).
+# Temporary rescue: V100 routes come back first.
+# /home and /v97-health stay missing until the full V97 base
+# file is restored over outcome_v92.py.
+# ============================================================
+import json
+import time
+import urllib
+import urllib.parse
+
+VERSION = "V100-rescue-base"
+
+
+def install(app, g=None):
+    print("[rescue] base stub install (V97 base missing, V100 chain only)")
+    return app
+
+
+
+# ============================================================
 # TVibe V100 APPEND PATCH - Full Upstash data mining, one shot
 # Paste this whole block at the END of outcome_v92.py on GitHub.
 # If V98/V99 patches are already there, paste V100 after them.
