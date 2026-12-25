@@ -2390,3 +2390,201 @@ def install(app, g=None):
     except Exception as exc:
         print("[v108] cache install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V109 APPEND PATCH - Persistent omni cache in Upstash
+# Paste at the END of outcome_v92.py, AFTER the V108 patch.
+# Problem: in-memory cache dies on every deploy/restart, so the
+# first check after each deploy always pays full upstream cost
+# (BONK 5.9-13.5s partial). V109 keeps memory cache plus an
+# Upstash copy with the same TTL policy and stale labelling:
+# partial 300s, caution 180s, ok 120s, avoid 60s.
+# ============================================================
+import threading as _v109_threading
+from urllib.parse import parse_qs as _v109_parse_qs
+
+VERSION = "V109"
+_V109_MEM = {}
+_V109_STATS = {"mem_hits": 0, "upstash_hits": 0, "stale_hits": 0, "misses": 0, "stores": 0}
+
+
+def _v109_mint(scope):
+    try:
+        qs = (scope.get("query_string") or b"").decode(errors="ignore")
+        values = _v109_parse_qs(qs).get("mint") or []
+        return values[0].strip() if values else None
+    except Exception:
+        return None
+
+
+def _v109_ttl(data):
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    verdict = str(data.get("verdict") or "").lower()
+    if dq.get("reliability") == "partial":
+        return 300.0
+    if verdict == "ok":
+        return 120.0
+    if verdict == "avoid":
+        return 60.0
+    return 180.0
+
+
+def _v109_upstash_get(mint):
+    try:
+        base, tok = _v100_upstash_conf()
+        if not base or not tok:
+            return None
+        raw = _v100_call(base, tok, "/get/omnicache:" + mint, timeout=5)
+        if isinstance(raw, str) and raw:
+            env = json.loads(raw)
+            if isinstance(env, dict) and isinstance(env.get("data"), dict):
+                return env
+    except Exception:
+        return None
+    return None
+
+
+def _v109_upstash_set(mint, envelope, ttl):
+    def _run():
+        try:
+            base, tok = _v100_upstash_conf()
+            if not base or not tok:
+                return
+            payload = json.dumps(["SET", "omnicache:" + mint, json.dumps(envelope), "EX", str(int(ttl))]).encode()
+            req = _v100_urllib_request.Request(
+                base,
+                data=payload,
+                headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with _v100_urllib_request.urlopen(req, timeout=5) as resp:
+                resp.read()
+        except Exception:
+            pass
+    _v109_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v109_serve(data, stored_at, ttl, valid_for, source):
+    now = time.time()
+    age = now - stored_at
+    stale = age > valid_for
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    dq["cached"] = True
+    dq["cache_age_s"] = round(age, 1)
+    dq["cache_source"] = source
+    data["data_quality"] = dq
+    data["cache"] = {
+        "age_s": round(age, 1),
+        "ttl_s": ttl,
+        "valid_for_s": valid_for,
+        "stale": stale,
+        "source": source,
+        "note": "Stale means older than filter.valid_for_s. Display only, re-check before gating size." if stale else "Within filter.valid_for_s.",
+    }
+    return json.dumps(data).encode(), stale
+
+
+_v109_orig_install = install
+
+
+def install(app, g=None):
+    result = _v109_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V109ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v109-health", "/cache-stats"):
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "persistent-omni-cache", "cache": dict(_V109_STATS), "mem_cached_mints": len(_V109_MEM)})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                mint = _v109_mint(scope)
+                now = time.time()
+                if mint:
+                    hit = _V109_MEM.get(mint)
+                    if hit and hit["expires_at"] > now:
+                        _V109_STATS["mem_hits"] += 1
+                        body, stale = _v109_serve(json.loads(json.dumps(hit["data"])), hit["stored_at"], hit["ttl_s"], hit["valid_for_s"], "memory")
+                        if stale:
+                            _V109_STATS["stale_hits"] += 1
+                        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"x-tvibe-cache", b"mem-hit")]})
+                        await send({"type": "http.response.body", "body": body})
+                        return
+                    env = None
+                    try:
+                        import asyncio as _asyncio
+                        env = await _asyncio.get_event_loop().run_in_executor(None, _v109_upstash_get, mint)
+                    except Exception:
+                        env = None
+                    if env:
+                        stored_at = float(env.get("stored_at") or 0)
+                        ttl = float(env.get("ttl_s") or 0)
+                        valid_for = float(env.get("valid_for_s") or 60)
+                        if stored_at and ttl and stored_at + ttl > now:
+                            _V109_STATS["upstash_hits"] += 1
+                            _V109_MEM[mint] = {"data": env["data"], "stored_at": stored_at, "expires_at": stored_at + ttl, "ttl_s": ttl, "valid_for_s": valid_for}
+                            body, stale = _v109_serve(json.loads(json.dumps(env["data"])), stored_at, ttl, valid_for, "upstash")
+                            if stale:
+                                _V109_STATS["stale_hits"] += 1
+                            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"x-tvibe-cache", b"upstash-hit")]})
+                            await send({"type": "http.response.body", "body": body})
+                            return
+                    _V109_STATS["misses"] += 1
+
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+
+                if mint and status == 200 and body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                        if data.get("verdict"):
+                            filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+                            valid_for = filt.get("valid_for_s")
+                            valid_for = float(valid_for) if isinstance(valid_for, (int, float)) else 60.0
+                            ttl = _v109_ttl(data)
+                            stored_at = time.time()
+                            _V109_MEM[mint] = {"data": data, "stored_at": stored_at, "expires_at": stored_at + ttl, "ttl_s": ttl, "valid_for_s": valid_for}
+                            _V109_STATS["stores"] += 1
+                            _v109_upstash_set(mint, {"stored_at": stored_at, "ttl_s": ttl, "valid_for_s": valid_for, "data": data}, ttl)
+                            if len(_V109_MEM) > 200:
+                                oldest = sorted(_V109_MEM.items(), key=lambda kv: kv[1]["stored_at"])[:50]
+                                for key, _ in oldest:
+                                    _V109_MEM.pop(key, None)
+                    except Exception:
+                        pass
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V109ASGI):
+            app.inner = _V109ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V109ASGI)
+            mode = "middleware"
+        print("[v109] persistent omni cache installed mode=" + mode)
+    except Exception as exc:
+        print("[v109] persistent cache install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
