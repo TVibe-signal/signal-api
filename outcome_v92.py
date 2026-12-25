@@ -2778,3 +2778,305 @@ def install(app, g=None):
     except Exception as exc:
         print("[v110] rpc probe install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V111 APPEND PATCH - Auto-calibration + automation loop
+# Paste at the END of outcome_v92.py, AFTER the V110 patch.
+# Closes the manual loop:
+# 1) measured_calibration is recomputed from the Upstash ledger
+#    (post 2026-12-05 era) instead of the frozen 2026-12-20
+#    pooled snapshot, refreshed in background every 6h and
+#    persisted to Upstash key calibration:auto.
+# 2) decision.verdict is aligned to the final top-level verdict
+#    (original kept as decision.pre_guard_verdict).
+# 3) GET /automation/run refreshes calibration and returns a
+#    daily summary. Point a daily cron-job.org job at it, with
+#    ?key= matching CRON_KEY / OUTCOME_KEY / CRON_SECRET if set.
+#    GET /automation/status shows last refresh and age.
+# ============================================================
+import os as _v111_os
+import threading as _v111_threading
+import urllib.request as _v111_urllib_request
+from urllib.parse import parse_qs as _v111_parse_qs
+
+VERSION = "V111"
+_V111_ERA_CUT = "2026-12-05"
+_V111_REFRESH_S = 6 * 3600
+_V111_STATE = {"calibration": None, "computed_at": 0, "refreshing": False, "last_error": None, "runs": 0}
+
+
+def _v111_band(score):
+    try:
+        score = float(score)
+    except Exception:
+        return "unknown"
+    if score < 20:
+        return "0_19"
+    if score < 40:
+        return "20_39"
+    if score < 60:
+        return "40_59"
+    if score < 80:
+        return "60_79"
+    return "80_100"
+
+
+def _v111_group(rows, key_fn):
+    groups = {}
+    for e in rows:
+        key = key_fn(e)
+        bucket = groups.setdefault(key, {"resolved_n": 0, "bad_n": 0})
+        bucket["resolved_n"] += 1
+        if _v100_is_bad(e):
+            bucket["bad_n"] += 1
+    out = {}
+    for key, bucket in groups.items():
+        n = bucket["resolved_n"]
+        bad_rate = round(bucket["bad_n"] / n, 4) if n else None
+        out[key] = {
+            "resolved_n": n,
+            "bad_outcome_rate": bad_rate,
+            "survival_rate": round(1 - bad_rate, 4) if bad_rate is not None else None,
+        }
+    return out
+
+
+def _v111_compute():
+    entries = _v100_fetch_ledger()
+    rows = _v101_resolved(entries)
+    dated = [(_v100_day(e), e) for e in rows]
+    post = [e for d, e in dated if d and d >= _V111_ERA_CUT]
+    use = post if len(post) >= 100 else rows
+    n = len(use)
+    bad = sum(1 for e in use if _v100_is_bad(e))
+    calibration = {
+        "basis": "TVibe resolved checks, era from %s, auto-computed from Upstash ledger" % _V111_ERA_CUT,
+        "era_cut": _V111_ERA_CUT,
+        "resolved_n": n,
+        "base_bad_rate": round(bad / n, 4) if n else None,
+        "by_verdict": _v111_group(use, lambda e: str(e.get("verdict") or "unknown").lower()),
+        "by_risk_band": _v111_group(use, _v100_risk_band),
+        "computed_at": int(time.time()),
+        "note": "Risk score ranks relative risk; it is not a probability. Bad outcome includes rug, abandoned, price decay and liquidity pulled.",
+    }
+    return calibration
+
+
+def _v111_persist(calibration):
+    def _run():
+        try:
+            base, tok = _v100_upstash_conf()
+            if not base or not tok:
+                return
+            payload = json.dumps(["SET", "calibration:auto", json.dumps(calibration)]).encode()
+            req = _v111_urllib_request.Request(
+                base,
+                data=payload,
+                headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with _v111_urllib_request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except Exception:
+            pass
+    _v111_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v111_refresh(force=False):
+    now = time.time()
+    if _V111_STATE["refreshing"]:
+        return False
+    if not force and _V111_STATE["calibration"] and now - _V111_STATE["computed_at"] < _V111_REFRESH_S:
+        return False
+    _V111_STATE["refreshing"] = True
+
+    def _run():
+        try:
+            calibration = _v111_compute()
+            _V111_STATE["calibration"] = calibration
+            _V111_STATE["computed_at"] = time.time()
+            _V111_STATE["last_error"] = None
+            _V111_STATE["runs"] += 1
+            _v111_persist(calibration)
+            print("[v111] auto-calibration refreshed n=" + str(calibration.get("resolved_n")))
+        except Exception as exc:
+            _V111_STATE["last_error"] = type(exc).__name__ + ": " + str(exc)[:160]
+            print("[v111] auto-calibration failed: " + str(_V111_STATE["last_error"]))
+        finally:
+            _V111_STATE["refreshing"] = False
+
+    _v111_threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
+def _v111_apply(data):
+    calibration = _V111_STATE.get("calibration")
+    verdict = str(data.get("verdict") or "").lower()
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else None
+    if decision is not None and verdict:
+        original = str(decision.get("verdict") or "").lower()
+        if original and original != verdict:
+            decision["pre_guard_verdict"] = original
+        decision["verdict"] = verdict
+        if data.get("risk_score") is not None:
+            decision["risk_score"] = data.get("risk_score")
+        data["decision"] = decision
+    if not calibration:
+        _v111_refresh()
+        return data
+    if time.time() - _V111_STATE["computed_at"] >= _V111_REFRESH_S:
+        _v111_refresh()
+    band = _v111_band(data.get("risk_score"))
+    measured = {
+        "risk_band": dict({"risk_band": band}, **(calibration["by_risk_band"].get(band) or {"resolved_n": 0, "bad_outcome_rate": None, "survival_rate": None})),
+        "verdict_group": dict({"verdict": verdict}, **(calibration["by_verdict"].get(verdict) or {"resolved_n": 0, "bad_outcome_rate": None, "survival_rate": None})),
+        "base_bad_rate": calibration.get("base_bad_rate"),
+        "basis": calibration.get("basis"),
+        "resolved_n": calibration.get("resolved_n"),
+        "computed_at": calibration.get("computed_at"),
+        "note": calibration.get("note"),
+    }
+    data["measured_calibration"] = measured
+    if decision is not None:
+        decision["measured_calibration"] = measured
+        data["decision"] = decision
+    return data
+
+
+def _v111_key_ok(scope):
+    expected = ""
+    for name in ("CRON_KEY", "OUTCOME_KEY", "CRON_SECRET", "OUTCOME_CRON_KEY"):
+        expected = (_v111_os.environ.get(name) or "").strip()
+        if expected:
+            break
+    if not expected:
+        return True
+    qs = (scope.get("query_string") or b"").decode(errors="ignore")
+    values = _v111_parse_qs(qs).get("key") or []
+    return bool(values) and values[0] == expected
+
+
+def _v111_daily_summary():
+    calibration = _v111_compute()
+    _V111_STATE["calibration"] = calibration
+    _V111_STATE["computed_at"] = time.time()
+    _V111_STATE["runs"] += 1
+    _v111_persist(calibration)
+    summary = {
+        "ok": True,
+        "version": VERSION,
+        "ran_at": int(time.time()),
+        "calibration": calibration,
+    }
+    try:
+        entries = _v100_fetch_ledger()
+        summary["guard_sim"] = _v102_guard_sim(entries)
+    except Exception as exc:
+        summary["guard_sim_error"] = type(exc).__name__
+    try:
+        summary["cache"] = dict(_V109_STATS)
+    except Exception:
+        pass
+    return summary
+
+
+_v111_orig_install = install
+
+
+def install(app, g=None):
+    result = _v111_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V111ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v111-health", "/auto-calibration", "/automation/status", "/automation/run"):
+                    if path == "/v111-health":
+                        resp = JSONResponse({"ok": True, "version": VERSION, "feature": "auto-calibration"})
+                        await resp(scope, receive, send)
+                        return
+                    if path == "/automation/status":
+                        age = int(time.time() - _V111_STATE["computed_at"]) if _V111_STATE["computed_at"] else None
+                        resp = JSONResponse({
+                            "ok": True,
+                            "version": VERSION,
+                            "calibration_ready": _V111_STATE["calibration"] is not None,
+                            "computed_at": int(_V111_STATE["computed_at"]) or None,
+                            "age_s": age,
+                            "refresh_every_s": _V111_REFRESH_S,
+                            "refreshing": _V111_STATE["refreshing"],
+                            "runs": _V111_STATE["runs"],
+                            "last_error": _V111_STATE["last_error"],
+                        })
+                        await resp(scope, receive, send)
+                        return
+                    if path == "/automation/run" and not _v111_key_ok(scope):
+                        resp = JSONResponse({"ok": False, "error": "bad_key"}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+                    try:
+                        import asyncio as _asyncio
+                        if path == "/automation/run":
+                            report = await _asyncio.get_event_loop().run_in_executor(None, _v111_daily_summary)
+                        else:
+                            _v111_refresh()
+                            report = {"ok": True, "version": VERSION, "calibration": _V111_STATE.get("calibration"), "refreshing": _V111_STATE["refreshing"]}
+                    except Exception as exc:
+                        report = {"ok": False, "version": VERSION, "error": type(exc).__name__ + ": " + str(exc)[:160]}
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+
+                if status == 200 and body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                        if data.get("verdict"):
+                            data = _v111_apply(data)
+                            body = json.dumps(data).encode()
+                            headers = [(k, v) for k, v in (start.get("headers") or []) if k.lower() != b"content-length"]
+                            headers.append((b"content-length", str(len(body)).encode()))
+                            await send({"type": "http.response.start", "status": 200, "headers": headers})
+                            await send({"type": "http.response.body", "body": body})
+                            return
+                    except Exception:
+                        pass
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V111ASGI):
+            app.inner = _V111ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V111ASGI)
+            mode = "middleware"
+        print("[v111] auto-calibration installed mode=" + mode)
+        _v111_refresh(force=True)
+    except Exception as exc:
+        print("[v111] auto-calibration install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
