@@ -2004,3 +2004,243 @@ def install(app, g=None):
     except Exception as exc:
         print("[v106] normalization install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V107 APPEND PATCH - Omni cache + Home v2
+# Paste at the END of outcome_v92.py, AFTER the V106 patch.
+# Evidence: BONK check took 12.60s then 12.08s (systematic RPC
+# timeout, not cold start). WIF 1.7s. filter.valid_for_s already
+# declares freshness (30s caution / 120s ok), so cache per mint
+# for exactly that long. Cached replies are labelled cached.
+# Home v2: one-tap example tokens, cautions/unknowns lists,
+# data-quality badge, no raw calibration JSON.
+# ============================================================
+from urllib.parse import parse_qs as _v107_parse_qs
+
+VERSION = "V107"
+_V107_CACHE = {}
+_V107_CACHE_STATS = {"hits": 0, "misses": 0, "stores": 0}
+
+_V107_HOME_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TVibe Signal - Solana token risk check</title>
+<meta name="description" content="Paste a Solana mint. Get a measured risk verdict backed by 5,491 resolved outcome checks.">
+<style>
+body{margin:0;background:#07090d;color:#e8ecf1;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:680px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:30px;margin:6px 0 4px}
+.sub{color:#9aa7b4;margin:0 0 18px;line-height:1.5}
+.box{display:flex;gap:8px}
+input{flex:1;background:#10151d;border:1px solid #26303d;border-radius:10px;color:#fff;padding:14px;font-size:15px;min-width:0}
+button{background:#00e5a0;border:0;border-radius:10px;padding:14px 20px;font-weight:700;font-size:15px;cursor:pointer;color:#04241a}
+button:disabled{opacity:.5}
+.examples{margin:12px 0 0;display:flex;gap:8px;flex-wrap:wrap}
+.examples button{background:#1a222e;color:#e8ecf1;border:1px solid #26303d;padding:9px 14px;font-size:14px}
+#out{margin-top:20px;background:#10151d;border:1px solid #26303d;border-radius:12px;padding:18px;display:none;line-height:1.55}
+.verdict{font-size:28px;font-weight:800;letter-spacing:.5px}
+.ok{color:#00e5a0}.caution{color:#ffd166}.avoid{color:#ff4d8d}
+.meta{color:#9aa7b4;font-size:14px}
+.badge{display:inline-block;border:1px solid #26303d;border-radius:999px;padding:3px 10px;font-size:13px;color:#9aa7b4;margin:8px 6px 0 0}
+ul{margin:8px 0;padding-left:20px;color:#c7d0da}
+.guard{background:#1d1710;border:1px solid #4d3a17;border-radius:10px;padding:12px;margin-top:12px;font-size:14px}
+.proof{margin-top:26px;color:#9aa7b4;font-size:14px;line-height:1.65}
+.proof b{color:#e8ecf1}
+a{color:#00cfff}
+.copy{margin-top:14px;background:#1a222e;color:#e8ecf1;border:1px solid #26303d}
+.small{font-size:13px;color:#6b7885;margin-top:18px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>TVibe Signal</h1>
+<p class="sub">Paste a Solana mint. Get a risk verdict measured against real 24h+ outcomes, not vibes.</p>
+<div class="box">
+<input id="mint" placeholder="Paste mint address" autocomplete="off" spellcheck="false">
+<button id="btn" onclick="check()">CHECK</button>
+</div>
+<div class="examples">
+<button onclick="example('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263')">Try BONK</button>
+<button onclick="example('EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm')">Try WIF</button>
+<button onclick="example('7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr')">Try POPCAT</button>
+</div>
+<div id="out"></div>
+<div class="proof">
+<b>Measured, not promised.</b> 5,491 resolved checks in the ledger.
+Since Dec 5, tokens marked <b>OK</b> ended bad <b>41.5%</b> of the time vs a 60.9% base rate.
+Tokens marked <b>AVOID</b> ended bad <b>71.6%</b>.
+OK tokens carrying hype flags died 94-98% historically, so the hype guard now downgrades them automatically.
+Raw data: <a href="/proof-pack">/proof-pack</a> - <a href="/era-split">/era-split</a> - <a href="/guard-sim">/guard-sim</a> - <a href="/reliability">/reliability</a>
+</div>
+<p class="small">Want the full risk setup for your trading? DM <b>SETUP</b> to <a href="https://x.com/realTVibe">@realTVibe</a> on X.
+This is a risk filter, not financial advice. No verdict makes a token safe.</p>
+</div>
+<script>
+var lastSummary = "";
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+function example(m){document.getElementById("mint").value=m;check();}
+function listHtml(title,items){
+  if(!items||!items.length){return "";}
+  var h="<p class='meta'><b>"+esc(title)+"</b></p><ul>";
+  items.forEach(function(x){h+="<li>"+esc(x)+"</li>";});
+  return h+"</ul>";
+}
+async function check(){
+  var m=document.getElementById("mint").value.trim();
+  var out=document.getElementById("out");
+  var btn=document.getElementById("btn");
+  out.style.display="block";
+  if(!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)){
+    out.innerHTML="That does not look like a Solana mint (32-44 base58 chars). Paste the full address.";
+    return;
+  }
+  btn.disabled=true;
+  out.innerHTML="Checking live... a partial-data token can take up to ~12 seconds.";
+  try{
+    var r=await fetch("/omni?mint="+encodeURIComponent(m),{cache:"no-store"});
+    var d=await r.json().catch(function(){return {};});
+    if(!r.ok){
+      out.innerHTML="<b>Error "+r.status+"</b><br>"+esc(d.detail||d.error||"No pair found or upstream unavailable. Retry in a few seconds.");
+      return;
+    }
+    var verdict=String(d.verdict||(d.filter&&d.filter.live_verdict)||(d.decision&&d.decision.verdict)||"unknown").toLowerCase();
+    var risk=(d.risk_score!=null?d.risk_score:(d.decision?d.decision.risk_score:"?"));
+    var html='<div class="verdict '+esc(verdict)+'">'+esc(verdict.toUpperCase())+"</div>";
+    html+="<div>"+esc(d.token||"Token")+" - risk score <b>"+esc(risk)+"/100</b></div>";
+    if(d.plain_english){html+="<p>"+esc(d.plain_english)+"</p>";}
+    html+=listHtml("Blockers",d.blockers);
+    html+=listHtml("Cautions",d.cautions);
+    html+=listHtml("Unknowns",d.unknowns);
+    if(d.guard_applied){
+      html+='<div class="guard"><b>Hype guard applied:</b> downgraded from OK to CAUTION.<br>'+esc(d.guard_applied.evidence||"")+"</div>";
+    }
+    var dq=d.data_quality||{};
+    if(dq.reliability){html+='<span class="badge">data: '+esc(dq.reliability)+"</span>";}
+    if(dq.completeness!=null){html+='<span class="badge">completeness: '+esc(Math.round(dq.completeness*100))+"%</span>";}
+    if(dq.latency_ms!=null){html+='<span class="badge">'+esc((dq.latency_ms/1000).toFixed(1))+"s</span>";}
+    if(dq.cached){html+='<span class="badge">cached '+esc(dq.cache_age_s)+"s ago</span>";}
+    lastSummary="TVibe check: "+(d.token||m)+" "+verdict.toUpperCase()+" (risk "+risk+"/100) "+
+      (d.plain_english||"")+" https://signal-api-24q4.onrender.com/home?mint="+m;
+    html+='<br><button class="copy" onclick="copySummary()">Copy summary</button>';
+    html+=' <a href="/omni?mint='+encodeURIComponent(m)+'" target="_blank">Open raw JSON</a>';
+    out.innerHTML=html;
+  }catch(e){
+    out.innerHTML="Network error. Retry in a few seconds.";
+  }finally{
+    btn.disabled=false;
+  }
+}
+function copySummary(){if(navigator.clipboard){navigator.clipboard.writeText(lastSummary);}}
+document.getElementById("mint").addEventListener("keydown",function(e){if(e.key==="Enter"){check();}});
+var q=new URLSearchParams(location.search);
+if(q.get("mint")){document.getElementById("mint").value=q.get("mint");check();}
+</script>
+</body>
+</html>
+"""
+
+
+def _v107_mint_from_scope(scope):
+    try:
+        qs = (scope.get("query_string") or b"").decode(errors="ignore")
+        values = _v107_parse_qs(qs).get("mint") or []
+        return values[0].strip() if values else None
+    except Exception:
+        return None
+
+
+_v107_orig_install = install
+
+
+def install(app, g=None):
+    result = _v107_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V107ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/home", "/landing"):
+                    resp = HTMLResponse(_V107_HOME_HTML)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v107-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "omni-cache-home-v2", "cache": dict(_V107_CACHE_STATS), "cached_mints": len(_V107_CACHE)})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                mint = _v107_mint_from_scope(scope)
+                now = time.time()
+                if mint:
+                    hit = _V107_CACHE.get(mint)
+                    if hit and hit["expires_at"] > now:
+                        _V107_CACHE_STATS["hits"] += 1
+                        try:
+                            data = json.loads(hit["body"].decode(errors="ignore"))
+                            dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+                            dq["cached"] = True
+                            dq["cache_age_s"] = round(now - hit["stored_at"], 1)
+                            data["data_quality"] = dq
+                            body = json.dumps(data).encode()
+                        except Exception:
+                            body = hit["body"]
+                        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"x-tvibe-cache", b"hit")]})
+                        await send({"type": "http.response.body", "body": body})
+                        return
+                    _V107_CACHE_STATS["misses"] += 1
+
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+
+                if mint and status == 200 and body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                        filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+                        ttl = filt.get("valid_for_s")
+                        ttl = float(ttl) if isinstance(ttl, (int, float)) else 60.0
+                        ttl = max(15.0, min(120.0, ttl))
+                        if data.get("verdict"):
+                            _V107_CACHE[mint] = {"body": body, "stored_at": time.time(), "expires_at": time.time() + ttl, "ttl_s": ttl}
+                            _V107_CACHE_STATS["stores"] += 1
+                            if len(_V107_CACHE) > 200:
+                                oldest = sorted(_V107_CACHE.items(), key=lambda kv: kv[1]["stored_at"])[:50]
+                                for key, _ in oldest:
+                                    _V107_CACHE.pop(key, None)
+                    except Exception:
+                        pass
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V107ASGI):
+            app.inner = _V107ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V107ASGI)
+            mode = "middleware"
+        print("[v107] omni cache + home v2 installed mode=" + mode)
+    except Exception as exc:
+        print("[v107] cache/home install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
