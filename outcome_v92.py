@@ -1263,3 +1263,411 @@ def install(app, g=None):
     except Exception as exc:
         print("[v103] guard install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V104 APPEND PATCH - Restore /home landing (lean)
+# Paste at the END of outcome_v92.py, AFTER the V103 patch.
+# The full V97 base is still missing from outcome_v92.py, so
+# /home 404s. This restores a lean landing without re-pasting
+# 1000+ lines: check box -> /omni (hype guard V103 included),
+# measured proof numbers, copy-summary, ref passthrough.
+# ============================================================
+
+VERSION = "V104"
+
+_V104_HOME_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TVibe Signal - Solana token risk check</title>
+<meta name="description" content="Paste a Solana mint. Get a measured risk verdict backed by 5,491 resolved outcome checks.">
+<style>
+body{margin:0;background:#07090d;color:#e8ecf1;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:680px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:30px;margin:6px 0 4px}
+.sub{color:#9aa7b4;margin:0 0 22px;line-height:1.5}
+.box{display:flex;gap:8px}
+input{flex:1;background:#10151d;border:1px solid #26303d;border-radius:10px;color:#fff;padding:14px;font-size:15px;min-width:0}
+button{background:#00e5a0;border:0;border-radius:10px;padding:14px 20px;font-weight:700;font-size:15px;cursor:pointer;color:#04241a}
+button:disabled{opacity:.5}
+#out{margin-top:20px;background:#10151d;border:1px solid #26303d;border-radius:12px;padding:18px;display:none;line-height:1.55}
+.verdict{font-size:26px;font-weight:800;letter-spacing:.5px}
+.ok{color:#00e5a0}.caution{color:#ffd166}.avoid{color:#ff4d8d}
+.flags{color:#9aa7b4;font-size:14px;word-break:break-word}
+.guard{background:#1d1710;border:1px solid #4d3a17;border-radius:10px;padding:12px;margin-top:12px;font-size:14px}
+.proof{margin-top:26px;color:#9aa7b4;font-size:14px;line-height:1.65}
+.proof b{color:#e8ecf1}
+a{color:#00cfff}
+.copy{margin-top:14px;background:#1a222e;color:#e8ecf1;border:1px solid #26303d}
+.small{font-size:13px;color:#6b7885;margin-top:18px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>TVibe Signal</h1>
+<p class="sub">Paste a Solana mint. Get a risk verdict measured against real 24h+ outcomes, not vibes.</p>
+<div class="box">
+<input id="mint" placeholder="Paste mint address" autocomplete="off" spellcheck="false">
+<button id="btn" onclick="check()">CHECK</button>
+</div>
+<div id="out"></div>
+<div class="proof">
+<b>Measured, not promised.</b> 5,491 resolved checks in the ledger.
+Since Dec 5, tokens marked <b>OK</b> ended bad <b>41.5%</b> of the time vs a 60.9% base rate.
+Tokens marked <b>AVOID</b> ended bad <b>71.6%</b>.
+OK tokens carrying hype flags died 94-98% historically, so the hype guard now downgrades them automatically.
+Raw data: <a href="/proof-pack">/proof-pack</a> - <a href="/era-split">/era-split</a> - <a href="/guard-sim">/guard-sim</a>
+</div>
+<p class="small">Want the full risk setup for your trading? DM <b>SETUP</b> to <a href="https://x.com/realTVibe">@realTVibe</a> on X.
+This is a risk filter, not financial advice. No verdict makes a token safe.</p>
+</div>
+<script>
+var lastSummary = "";
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+async function check(){
+  var m = document.getElementById("mint").value.trim();
+  var out = document.getElementById("out");
+  var btn = document.getElementById("btn");
+  out.style.display = "block";
+  if(!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)){
+    out.innerHTML = "That does not look like a Solana mint (32-44 base58 chars). Paste the full address.";
+    return;
+  }
+  btn.disabled = true;
+  out.innerHTML = "Checking live... first request can take a few seconds.";
+  try{
+    var r = await fetch("/omni?mint=" + encodeURIComponent(m), {cache:"no-store"});
+    var d = await r.json().catch(function(){return {};});
+    if(!r.ok){
+      out.innerHTML = "<b>Error " + r.status + "</b><br>" + esc(d.detail || d.error || "No pair found or upstream unavailable. Retry in a few seconds.");
+      return;
+    }
+    var verdict = String(d.verdict || (d.decision && d.decision.verdict) || "unknown").toLowerCase();
+    var risk = (d.risk_score != null ? d.risk_score : (d.score != null ? d.score : "?"));
+    var flags = Array.isArray(d.flags) ? d.flags.join(", ") : "";
+    var html = '<div class="verdict ' + esc(verdict) + '">' + esc(verdict.toUpperCase()) + "</div>";
+    html += "<div>Risk score: <b>" + esc(risk) + "</b></div>";
+    if(d.plain_english){ html += "<p>" + esc(typeof d.plain_english === "string" ? d.plain_english : JSON.stringify(d.plain_english)) + "</p>"; }
+    if(flags){ html += '<p class="flags">Flags: ' + esc(flags) + "</p>"; }
+    if(d.guard_applied){
+      html += '<div class="guard"><b>Hype guard applied:</b> downgraded from OK to CAUTION because of ' +
+        esc((d.guard_applied.matched_flags || []).join(", ")) + ".<br>" + esc(d.guard_applied.evidence || "") + "</div>";
+    }
+    if(d.measured_calibration){
+      html += '<p class="flags">Measured calibration: ' + esc(JSON.stringify(d.measured_calibration)) + "</p>";
+    }
+    lastSummary = "TVibe check: " + verdict.toUpperCase() + " (risk " + risk + ") " + m +
+      (flags ? " flags: " + flags : "") + " https://signal-api-24q4.onrender.com/home";
+    html += '<button class="copy" onclick="copySummary()">Copy summary</button>';
+    html += ' <a href="/omni?mint=' + encodeURIComponent(m) + '" target="_blank">Open raw JSON</a>';
+    out.innerHTML = html;
+  }catch(e){
+    out.innerHTML = "Network error. Retry in a few seconds.";
+  }finally{
+    btn.disabled = false;
+  }
+}
+function copySummary(){
+  if(navigator.clipboard){ navigator.clipboard.writeText(lastSummary); }
+}
+document.getElementById("mint").addEventListener("keydown", function(e){ if(e.key === "Enter"){ check(); } });
+var q = new URLSearchParams(location.search);
+if(q.get("mint")){ document.getElementById("mint").value = q.get("mint"); check(); }
+</script>
+</body>
+</html>
+"""
+
+
+_v104_orig_install = install
+
+
+def install(app, g=None):
+    result = _v104_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V104ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/home", "/landing"):
+                    resp = HTMLResponse(_V104_HOME_HTML)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v104-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "home-restored"})
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V104ASGI):
+            app.inner = _V104ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V104ASGI)
+            mode = "middleware"
+        print("[v104] home restored mode=" + mode + " routes=/home,/landing")
+    except Exception as exc:
+        print("[v104] home install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
+# ============================================================
+# TVibe V105 APPEND PATCH - Data Reliability Loop (measure+verify)
+# Paste at the END of outcome_v92.py, AFTER the V104 patch.
+# This is Loop #1 from the Graph+Loop design, lean version:
+#   measure every /omni response (latency, status, completeness)
+#   verify completeness, inject data_quality into the response
+#   retry once on 429/5xx/empty, count retry success
+#   persist daily counters to Upstash hash reliability:YYYYMMDD
+#   read it back at /reliability
+# No agents, no Celery. Nodes are functions, state is Upstash.
+# ============================================================
+import threading as _v105_threading
+
+VERSION = "V105"
+_V105_FIELDS = (
+    "verdict", "risk_score", "flags", "liquidity_usd",
+    "price_usd", "volume_24h", "age_h", "breakdown",
+    "lp_lock", "onchain", "dev",
+)
+_V105_STATS = {
+    "since_boot_at": None,
+    "total": 0, "ok": 0, "partial": 0, "empty": 0,
+    "error": 0, "rate_limited": 0,
+    "retries": 0, "retry_success": 0,
+    "latency_ms": [],
+    "missing_fields": {},
+    "recent": [],
+}
+
+
+def _v105_day_key():
+    return "reliability:" + time.strftime("%Y%m%d", time.gmtime())
+
+
+def _v105_persist(fields):
+    def _run():
+        try:
+            base, tok = _v100_upstash_conf()
+            if not base or not tok:
+                return
+            for field in fields:
+                _v100_call(base, tok, "/hincrby/" + _v105_day_key() + "/" + field + "/1", timeout=5)
+        except Exception:
+            pass
+    _v105_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v105_completeness(data):
+    if not isinstance(data, dict):
+        return 0.0, list(_V105_FIELDS)
+    present = []
+    missing = []
+    for field in _V105_FIELDS:
+        value = data.get(field)
+        if value is None or value == "" or value == {} or value == []:
+            # flags=[] is valid data, not missing
+            if field == "flags" and isinstance(value, list):
+                present.append(field)
+            else:
+                missing.append(field)
+        else:
+            present.append(field)
+    score = round(len(present) / len(_V105_FIELDS), 3) if _V105_FIELDS else 0.0
+    return score, missing
+
+
+def _v105_record(status, latency_ms, completeness, missing, retried, retry_ok):
+    if _V105_STATS["since_boot_at"] is None:
+        _V105_STATS["since_boot_at"] = int(time.time())
+    _V105_STATS["total"] += 1
+    if status == 429:
+        kind = "rate_limited"
+    elif status is None or status >= 500:
+        kind = "error"
+    elif completeness == 0:
+        kind = "empty"
+    elif completeness < 0.7:
+        kind = "partial"
+    else:
+        kind = "ok"
+    _V105_STATS[kind] += 1
+    if retried:
+        _V105_STATS["retries"] += 1
+        if retry_ok:
+            _V105_STATS["retry_success"] += 1
+    lat = _V105_STATS["latency_ms"]
+    lat.append(round(latency_ms, 1))
+    if len(lat) > 500:
+        del lat[: len(lat) - 500]
+    for field in missing:
+        _V105_STATS["missing_fields"][field] = _V105_STATS["missing_fields"].get(field, 0) + 1
+    _V105_STATS["recent"].append({
+        "ts": int(time.time()), "status": status, "kind": kind,
+        "latency_ms": round(latency_ms, 1), "completeness": completeness,
+        "missing": missing, "retried": retried,
+    })
+    if len(_V105_STATS["recent"]) > 50:
+        del _V105_STATS["recent"][: len(_V105_STATS["recent"]) - 50]
+    persist = ["total", kind]
+    if retried:
+        persist.append("retries")
+        if retry_ok:
+            persist.append("retry_success")
+    _v105_persist(persist)
+    return kind
+
+
+def _v105_report():
+    total = _V105_STATS["total"] or 0
+    lat = sorted(_V105_STATS["latency_ms"])
+    def _pct(p):
+        if not lat:
+            return None
+        idx = int(round((p / 100.0) * (len(lat) - 1)))
+        return lat[max(0, min(len(lat) - 1, idx))]
+    today = {}
+    try:
+        base, tok = _v100_upstash_conf()
+        if base and tok:
+            raw = _v100_call(base, tok, "/hgetall/" + _v105_day_key(), timeout=5) or []
+            if isinstance(raw, list):
+                for i in range(0, len(raw) - 1, 2):
+                    try:
+                        today[str(raw[i])] = int(raw[i + 1])
+                    except Exception:
+                        today[str(raw[i])] = raw[i + 1]
+    except Exception:
+        today = {"error": "upstash_read_failed"}
+    return {
+        "version": VERSION,
+        "since_boot_at": _V105_STATS["since_boot_at"],
+        "total": total,
+        "ok": _V105_STATS["ok"],
+        "partial": _V105_STATS["partial"],
+        "empty": _V105_STATS["empty"],
+        "error": _V105_STATS["error"],
+        "rate_limited": _V105_STATS["rate_limited"],
+        "ok_rate": round(_V105_STATS["ok"] / total, 4) if total else None,
+        "retries": _V105_STATS["retries"],
+        "retry_success": _V105_STATS["retry_success"],
+        "latency_ms": {"p50": _pct(50), "p95": _pct(95), "max": lat[-1] if lat else None},
+        "missing_fields_top": dict(sorted(_V105_STATS["missing_fields"].items(), key=lambda kv: -kv[1])[:10]),
+        "today_upstash": today,
+        "recent": list(reversed(_V105_STATS["recent"][-10:])),
+        "note": "Completeness = share of expected fields present in /omni JSON. partial < 0.7. Retry fires once on 429/5xx/empty.",
+    }
+
+
+_v105_orig_install = install
+
+
+def install(app, g=None):
+    result = _v105_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V105ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def _call_inner(self, scope, receive):
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                return messages, start, body
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v105-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "data-reliability-loop"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/reliability":
+                    resp = JSONResponse(_v105_report())
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                started = time.time()
+                messages, start, body = await self._call_inner(scope, receive)
+                status = start.get("status") if start else None
+                retried = False
+                retry_ok = False
+
+                if status is None or status == 429 or status >= 500 or not body:
+                    retried = True
+                    try:
+                        import asyncio as _asyncio
+                        await _asyncio.sleep(0.8)
+                    except Exception:
+                        pass
+
+                    async def _empty_receive():
+                        return {"type": "http.request", "body": b"", "more_body": False}
+
+                    messages2, start2, body2 = await self._call_inner(scope, _empty_receive)
+                    status2 = start2.get("status") if start2 else None
+                    if status2 == 200 and body2:
+                        messages, start, body, status = messages2, start2, body2, status2
+                        retry_ok = True
+
+                latency_ms = (time.time() - started) * 1000.0
+                data = None
+                if body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                    except Exception:
+                        data = None
+                completeness, missing = _v105_completeness(data if isinstance(data, dict) else None)
+                kind = _v105_record(status, latency_ms, completeness, missing, retried, retry_ok)
+
+                if isinstance(data, dict) and status == 200:
+                    data["data_quality"] = {
+                        "completeness": completeness,
+                        "missing_fields": missing,
+                        "reliability": kind,
+                        "latency_ms": round(latency_ms, 1),
+                        "retried": retried,
+                    }
+                    new_body = json.dumps(data).encode()
+                    headers = [(k, v) for k, v in (start.get("headers", []) if start else [])
+                               if k.lower() not in (b"content-length", b"content-encoding", b"etag")]
+                    headers.append((b"content-length", str(len(new_body)).encode()))
+                    await send({"type": "http.response.start", "status": status, "headers": headers})
+                    await send({"type": "http.response.body", "body": new_body})
+                    return
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V105ASGI):
+            app.inner = _V105ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V105ASGI)
+            mode = "middleware"
+        print("[v105] data reliability loop installed mode=" + mode + " routes=/reliability")
+    except Exception as exc:
+        print("[v105] reliability install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
