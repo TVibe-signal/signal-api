@@ -987,3 +987,159 @@ def install(app, g=None):
     except Exception as exc:
         print("[v101] intercept failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V102 APPEND PATCH - Label audit + guard simulation
+# Paste at the END of outcome_v92.py, AFTER the V101 patch.
+# Findings driving this:
+# 1) OK verdict + hype/new flags (new_pair, high_activity,
+#    high_turnover, dip_absorbed, very_new_pair, volume_spike)
+#    died 100% in false-safe mining: 0 survivors with those flags.
+# 2) Established high-liquidity tokens (TRUMP, PENGU, WIF) got
+#    outcome=abandoned with price_chg=null. Suspect label bug:
+#    missing price data counted as death.
+# New read-only routes (simulation only, scoring unchanged):
+#   /v102-health
+#   /label-audit   suspect abandoned labels by liquidity band
+#   /guard-sim     what OK bad-rate becomes if hype guard applied
+# ============================================================
+
+VERSION = "V102"
+_V102_HYPE_FLAGS = (
+    "new_pair", "very_new_pair", "brand_new_pair",
+    "high_activity", "high_turnover", "extreme_turnover",
+    "dip_absorbed", "volume_spike", "extreme_volume_spike",
+    "strong_momentum", "late_entry_risk",
+)
+_V102_ERA_CUT = "2026-12-05"
+
+
+def _v102_flags(e):
+    flags = e.get("flags")
+    return flags if isinstance(flags, list) else []
+
+
+def _v102_rate(rows):
+    n = len(rows)
+    bad = sum(1 for e in rows if _v100_is_bad(e))
+    return {
+        "n": n,
+        "bad": bad,
+        "bad_rate": round(bad / n, 4) if n else None,
+        "median_price_chg_24h_plus": _v100_median(
+            [v for v in (_v100_num(e.get("price_chg_24h_plus")) for e in rows) if v is not None]
+        ),
+    }
+
+
+def _v102_label_audit(entries):
+    rows = _v101_resolved(entries)
+    abandoned = [e for e in rows if str(e.get("outcome") or e.get("outcome_24h") or "").lower() == "abandoned"]
+    null_price = [e for e in abandoned if _v100_num(e.get("price_chg_24h_plus")) is None]
+    def _liq_over(rows_, threshold):
+        return [e for e in rows_ if (_v100_num(e.get("liquidity_usd")) or 0) > threshold]
+    suspect = _liq_over(null_price, 100000)
+    by_verdict = {}
+    for e in suspect:
+        v = str(e.get("verdict") or "unknown").lower()
+        by_verdict[v] = by_verdict.get(v, 0) + 1
+    examples = sorted(suspect, key=lambda e: _v100_num(e.get("liquidity_usd")) or 0, reverse=True)[:15]
+    return {
+        "version": VERSION,
+        "resolved": len(rows),
+        "abandoned_total": len(abandoned),
+        "abandoned_null_price": len(null_price),
+        "suspect_liq_over_100k": len(suspect),
+        "suspect_liq_over_500k": len(_liq_over(null_price, 500000)),
+        "suspect_liq_over_1m": len(_liq_over(null_price, 1000000)),
+        "suspect_by_verdict": by_verdict,
+        "suspect_share_of_all_bad": round(
+            len(suspect) / max(1, sum(1 for e in rows if _v100_is_bad(e))), 4
+        ),
+        "top_suspect_examples": [_v100_example(e) for e in examples],
+        "note": "Abandoned + no price data + high liquidity at check time looks like a data-fetch failure labeled as death, not a real death.",
+    }
+
+
+def _v102_guard_sim(entries):
+    rows = _v101_resolved(entries)
+    ok_rows = [e for e in rows if str(e.get("verdict") or "").lower() == "ok"]
+    def _has_hype(e):
+        return any(f in _V102_HYPE_FLAGS for f in _v102_flags(e))
+    def _sim(label, subset):
+        kept = [e for e in subset if not _has_hype(e)]
+        downgraded = [e for e in subset if _has_hype(e)]
+        return {
+            "window": label,
+            "ok_before": _v102_rate(subset),
+            "ok_after_guard": _v102_rate(kept),
+            "downgraded_to_caution": _v102_rate(downgraded),
+        }
+    post = [e for e in ok_rows if (_v100_day(e) or "") >= _V102_ERA_CUT]
+    per_flag = {}
+    for flag in _V102_HYPE_FLAGS:
+        hit = [e for e in ok_rows if flag in _v102_flags(e)]
+        if hit:
+            per_flag[flag] = _v102_rate(hit)
+    return {
+        "version": VERSION,
+        "hype_flags": list(_V102_HYPE_FLAGS),
+        "pooled": _sim("all", ok_rows),
+        "post_era_cut": _sim("from " + _V102_ERA_CUT, post),
+        "per_flag_inside_ok": per_flag,
+        "note": "Simulation only. If ok_after_guard bad_rate drops hard while downgraded group is near 100% bad, the guard is safe to apply to live scoring.",
+    }
+
+
+_v102_orig_install = install
+
+
+def install(app, g=None):
+    result = _v102_orig_install(app, g)
+    try:
+        from fastapi import Request
+        from fastapi.responses import JSONResponse
+
+        async def _health(request):
+            return JSONResponse({"ok": True, "version": VERSION, "feature": "label-audit-guard-sim", "via": "asgi-intercept"})
+
+        def _wrap(fn, err):
+            async def _handler(request):
+                try:
+                    return JSONResponse(fn(_v100_fetch_ledger()))
+                except Exception as exc:
+                    return JSONResponse({"error": err, "detail": str(exc), "version": VERSION}, status_code=503)
+            return _handler
+
+        _handlers = {
+            "/v102-health": _health,
+            "/label-audit": _wrap(_v102_label_audit, "label_audit_unavailable"),
+            "/guard-sim": _wrap(_v102_guard_sim, "guard_sim_unavailable"),
+        }
+
+        class _V102ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                if scope.get("type") == "http" and scope.get("method") == "GET":
+                    handler = _handlers.get(scope.get("path") or "")
+                    if handler is not None:
+                        req = Request(scope, receive=receive)
+                        resp = await handler(req)
+                        await resp(scope, receive, send)
+                        return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V102ASGI):
+            app.inner = _V102ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V102ASGI)
+            mode = "middleware"
+        print("[v102] ASGI intercept installed mode=" + mode + " routes=/label-audit,/guard-sim")
+    except Exception as exc:
+        print("[v102] intercept failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
