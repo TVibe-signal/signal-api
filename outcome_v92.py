@@ -791,3 +791,199 @@ def install(app, g=None):
     except Exception as exc:
         print("[v100.1] intercept failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V101 APPEND PATCH - Era split + false-safe mining
+# Paste at the END of outcome_v92.py, AFTER the V100.1 fix.
+# Reason: pooled calibration mixes two regimes. Oct/Nov entries
+# died ~95-100%, from 2026-12-05 bad rate drops to ~40-65%.
+# Retuning weights on pooled data would tune to a dead regime.
+# New read-only routes:
+#   /v101-health
+#   /era-split     pre/post 2026-12-05 + last 7/14/30d windows
+#   /false-safe    OK verdict that still died vs OK that survived
+#   /dead-guard    already-dead flags that still got ok/caution
+# Scoring and existing routes are unchanged.
+# ============================================================
+from datetime import datetime as _v101_datetime, timezone as _v101_timezone, timedelta as _v101_timedelta
+
+VERSION = "V101"
+_V101_ERA_CUT = "2026-12-05"
+_V101_DEAD_FLAGS = ("dead_pool", "no_recent_trades", "price_collapse_24h", "heavy_selling")
+
+
+def _v101_resolved(entries):
+    clean = _v100_clean_entries(entries)
+    return [e for e in clean if _v100_is_resolved(e)]
+
+
+def _v101_summary(rows):
+    n = len(rows)
+    bad = sum(1 for e in rows if _v100_is_bad(e))
+    base = round(bad / n, 4) if n else None
+    outcomes = {}
+    for e in rows:
+        key = str(e.get("outcome") or e.get("outcome_24h") or "unknown")
+        outcomes[key] = outcomes.get(key, 0) + 1
+    return {
+        "n": n,
+        "bad": bad,
+        "base_bad_rate": base,
+        "by_verdict": _v100_group(rows, lambda e: str(e.get("verdict") or "unknown").lower(), base),
+        "by_risk_band": _v100_group(rows, _v100_risk_band, base),
+        "by_outcome": dict(sorted(outcomes.items(), key=lambda kv: -kv[1])),
+    }
+
+
+def _v101_era_split(entries):
+    rows = _v101_resolved(entries)
+    dated = [( _v100_day(e), e) for e in rows]
+    dated = [(d, e) for d, e in dated if d]
+    pre = [e for d, e in dated if d < _V101_ERA_CUT]
+    post = [e for d, e in dated if d >= _V101_ERA_CUT]
+    out = {
+        "version": VERSION,
+        "era_cut": _V101_ERA_CUT,
+        "pre_cut": _v101_summary(pre),
+        "post_cut": _v101_summary(post),
+    }
+    if dated:
+        max_day = max(d for d, _ in dated)
+        max_dt = _v101_datetime.strptime(max_day, "%Y-%m-%d").replace(tzinfo=_v101_timezone.utc)
+        out["max_day_in_ledger"] = max_day
+        for days in (7, 14, 30):
+            start = (max_dt - _v101_timedelta(days=days - 1)).strftime("%Y-%m-%d")
+            window = [e for d, e in dated if d >= start]
+            out["last_%dd" % days] = dict({"from": start}, **_v101_summary(window))
+    out["note"] = "Windows anchor on the newest ledger day, not today, to avoid pending-entry bias."
+    return out
+
+
+def _v101_flag_prevalence(rows, min_count=10):
+    counts = {}
+    for e in rows:
+        flags = e.get("flags")
+        if not isinstance(flags, list):
+            continue
+        for f in {x for x in flags if isinstance(x, str) and x}:
+            counts[f] = counts.get(f, 0) + 1
+    n = len(rows) or 1
+    return {
+        f: {"count": c, "prevalence": round(c / n, 4)}
+        for f, c in counts.items() if c >= min_count
+    }
+
+
+def _v101_false_safe(entries):
+    rows = _v101_resolved(entries)
+    ok_rows = [e for e in rows if str(e.get("verdict") or "").lower() == "ok"]
+    ok_bad = [e for e in ok_rows if _v100_is_bad(e)]
+    ok_survived = [e for e in ok_rows if not _v100_is_bad(e)]
+    prev_bad = _v101_flag_prevalence(ok_bad)
+    prev_surv = _v101_flag_prevalence(ok_survived)
+    diffs = []
+    for flag in set(prev_bad) | set(prev_surv):
+        pb = prev_bad.get(flag, {}).get("prevalence", 0.0)
+        ps = prev_surv.get(flag, {}).get("prevalence", 0.0)
+        diffs.append({
+            "flag": flag,
+            "in_ok_bad": pb,
+            "in_ok_survived": ps,
+            "diff": round(pb - ps, 4),
+            "count_ok_bad": prev_bad.get(flag, {}).get("count", 0),
+            "count_ok_survived": prev_surv.get(flag, {}).get("count", 0),
+        })
+    diffs.sort(key=lambda r: -abs(r["diff"]))
+    def _med(rows_, key):
+        vals = [v for v in (_v100_num(e.get(key)) for e in rows_) if v is not None]
+        return _v100_median(vals)
+    recent_bad = sorted(ok_bad, key=lambda e: _v100_num(e.get("ts")) or 0, reverse=True)[:10]
+    return {
+        "version": VERSION,
+        "ok_total": len(ok_rows),
+        "ok_bad": len(ok_bad),
+        "ok_survived": len(ok_survived),
+        "ok_bad_rate": round(len(ok_bad) / len(ok_rows), 4) if ok_rows else None,
+        "median_risk_score": {"ok_bad": _med(ok_bad, "risk_score"), "ok_survived": _med(ok_survived, "risk_score")},
+        "median_liquidity_usd": {"ok_bad": _med(ok_bad, "liquidity_usd"), "ok_survived": _med(ok_survived, "liquidity_usd")},
+        "flag_prevalence_diff_top20": diffs[:20],
+        "recent_false_safe_examples": [_v100_example(e) for e in recent_bad],
+        "note": "Positive diff = flag appears more in OK tokens that died. Candidate guard rules come from the top of this list.",
+    }
+
+
+def _v101_dead_guard(entries):
+    rows = _v101_resolved(entries)
+    out = {"version": VERSION, "dead_flags": list(_V101_DEAD_FLAGS), "by_flag": {}}
+    for flag in _V101_DEAD_FLAGS:
+        hit = [e for e in rows if isinstance(e.get("flags"), list) and flag in e["flags"]]
+        by_verdict = {}
+        for e in hit:
+            v = str(e.get("verdict") or "unknown").lower()
+            by_verdict[v] = by_verdict.get(v, 0) + 1
+        bad = sum(1 for e in hit if _v100_is_bad(e))
+        out["by_flag"][flag] = {
+            "n": len(hit),
+            "bad_rate": round(bad / len(hit), 4) if hit else None,
+            "by_verdict": by_verdict,
+            "median_price_chg_24h_plus": _v100_median(
+                [v for v in (_v100_num(e.get("price_chg_24h_plus")) for e in hit) if v is not None]
+            ),
+        }
+    out["note"] = "Already-dead tokens cannot die twice, so they look protective in pooled stats. They need their own DEAD verdict, not OK/CAUTION."
+    return out
+
+
+_v101_orig_install = install
+
+
+def install(app, g=None):
+    result = _v101_orig_install(app, g)
+    try:
+        from fastapi import Request
+        from fastapi.responses import JSONResponse
+
+        async def _health(request):
+            return JSONResponse({"ok": True, "version": VERSION, "feature": "era-split-false-safe", "via": "asgi-intercept"})
+
+        def _wrap(fn, err):
+            async def _handler(request):
+                try:
+                    return JSONResponse(fn(_v100_fetch_ledger()))
+                except Exception as exc:
+                    return JSONResponse({"error": err, "detail": str(exc), "version": VERSION}, status_code=503)
+            return _handler
+
+        _handlers = {
+            "/v101-health": _health,
+            "/era-split": _wrap(_v101_era_split, "era_split_unavailable"),
+            "/false-safe": _wrap(_v101_false_safe, "false_safe_unavailable"),
+            "/dead-guard": _wrap(_v101_dead_guard, "dead_guard_unavailable"),
+        }
+
+        class _V101ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                if scope.get("type") == "http" and scope.get("method") == "GET":
+                    handler = _handlers.get(scope.get("path") or "")
+                    if handler is not None:
+                        req = Request(scope, receive=receive)
+                        resp = await handler(req)
+                        await resp(scope, receive, send)
+                        return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V101ASGI):
+            app.inner = _V101ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V101ASGI)
+            mode = "middleware"
+        print("[v101] ASGI intercept installed mode=" + mode + " routes=/era-split,/false-safe,/dead-guard")
+    except Exception as exc:
+        print("[v101] intercept failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
