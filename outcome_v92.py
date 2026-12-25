@@ -1671,3 +1671,336 @@ def install(app, g=None):
     except Exception as exc:
         print("[v105] reliability install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V106 APPEND PATCH - Omni schema normalization + guard fix
+# Paste at the END of outcome_v92.py, AFTER the V105 patch.
+# Live /omni shape (verified 2026-12-25):
+#   decision.verdict / decision.risk_score / filter.live_verdict
+#   NO top-level verdict, risk_score or flags.
+# Consequences fixed here:
+#   V105 completeness measured the wrong schema (0.091 false)
+#   V104 /home read top-level fields and showed risk "?"
+#   V103 hype guard looked for top-level flags, may never fire
+# V106 sits outermost: normalizes aliases, recomputes
+# data_quality on the real schema, shadows /reliability with
+# corrected counters, and applies the hype guard to the real
+# live verdict using exact flags if present anywhere in the
+# payload, else caution/blocker phrases.
+# ============================================================
+import threading as _v106_threading
+
+VERSION = "V106"
+_V106_HARD_FLAGS = (
+    "new_pair", "very_new_pair", "brand_new_pair",
+    "high_activity", "high_turnover", "extreme_turnover",
+    "dip_absorbed", "strong_momentum", "late_entry_risk",
+)
+_V106_PHRASES = (
+    "new pair", "very new", "minutes old", "momentum",
+    "volume spike", "high activity", "turnover",
+    "late entry", "dip absorbed",
+)
+_V106_STATS = {
+    "since_boot_at": None, "total": 0, "ok": 0, "partial": 0,
+    "empty": 0, "error": 0, "rate_limited": 0,
+    "guard_fired": 0, "latency_ms": [], "recent": [],
+}
+
+
+def _v106_get(data, path):
+    cur = data
+    for part in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+def _v106_collect_flags(obj, depth=0):
+    found = []
+    if depth > 4:
+        return found
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in ("flags", "research_flags", "pre_rug") and isinstance(value, list):
+                found.extend([x for x in value if isinstance(x, str)])
+            elif isinstance(value, (dict, list)):
+                found.extend(_v106_collect_flags(value, depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                found.extend(_v106_collect_flags(item, depth + 1))
+    return found
+
+
+def _v106_completeness(data):
+    checks = {
+        "mint": data.get("mint"),
+        "token": data.get("token"),
+        "decision.verdict": _v106_get(data, "decision.verdict"),
+        "decision.risk_score": _v106_get(data, "decision.risk_score"),
+        "filter.live_verdict": _v106_get(data, "filter.live_verdict"),
+        "liquidity_usd": data.get("liquidity_usd"),
+        "pair_age_minutes": data.get("pair_age_minutes"),
+        "security": data.get("security"),
+        "summary": data.get("summary"),
+        "community": data.get("community"),
+        "debate": data.get("debate"),
+    }
+    missing = [k for k, v in checks.items() if v is None or v == "" or v == {}]
+    score = round((len(checks) - len(missing)) / len(checks), 3)
+    return score, missing
+
+
+def _v106_is_partial(data, completeness):
+    if completeness < 0.8:
+        return True
+    security = data.get("security") if isinstance(data.get("security"), dict) else {}
+    if security.get("available") is False:
+        return True
+    if "market_only" in str(data.get("summary") or ""):
+        return True
+    unknowns = _v106_get(data, "decision.unknowns") or []
+    if any("did not answer" in str(u) for u in unknowns):
+        return True
+    return False
+
+
+def _v106_normalize(data):
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+    filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+    security = data.get("security") if isinstance(data.get("security"), dict) else {}
+
+    live_verdict = str(filt.get("live_verdict") or decision.get("verdict") or "").lower() or None
+    exact_flags = _v106_collect_flags(data)
+    matched = [f for f in exact_flags if f in _V106_HARD_FLAGS]
+    phrases = []
+    for text in list(decision.get("blockers") or []) + list(decision.get("cautions") or []):
+        low = str(text).lower()
+        for phrase in _V106_PHRASES:
+            if phrase in low:
+                phrases.append(phrase)
+
+    guard_fired = False
+    if live_verdict == "ok" and (matched or phrases):
+        guard_fired = True
+        live_verdict = "caution"
+        if filt:
+            filt["original_live_verdict"] = "ok"
+            filt["live_verdict"] = "caution"
+            filt["pass"] = False
+            reasons = filt.get("reasons") if isinstance(filt.get("reasons"), list) else []
+            reasons.append("hype_guard_v106: " + ", ".join(matched or phrases))
+            filt["reasons"] = reasons
+        if decision:
+            decision["original_verdict"] = decision.get("verdict")
+            decision["verdict"] = "caution"
+        data["guard_applied"] = {
+            "rule": "hype_guard_v106",
+            "matched_flags": matched,
+            "matched_phrases": sorted(set(phrases)),
+            "from": "ok",
+            "to": "caution",
+            "evidence": "In 5,491 resolved TVibe checks, OK tokens carrying hype/new-pair flags died 94-98% of the time with median price change near -99%.",
+        }
+        summary = str(data.get("summary") or "")
+        if ": OK" in summary:
+            data["summary"] = summary.replace(": OK", ": CAUTION (hype guard)", 1)
+
+    if live_verdict:
+        data["verdict"] = live_verdict
+    if decision.get("risk_score") is not None:
+        data["risk_score"] = decision.get("risk_score")
+    reasons_text = list(decision.get("blockers") or []) + list(decision.get("cautions") or [])
+    data["flags"] = exact_flags if exact_flags else reasons_text
+    data["cautions"] = decision.get("cautions") or []
+    data["blockers"] = decision.get("blockers") or []
+    data["unknowns"] = decision.get("unknowns") or []
+    if decision.get("measured_calibration") is not None:
+        data["measured_calibration"] = decision.get("measured_calibration")
+    if data.get("summary") and not data.get("plain_english"):
+        data["plain_english"] = data.get("summary")
+    age_min = data.get("pair_age_minutes")
+    if isinstance(age_min, (int, float)):
+        data["age_h"] = round(age_min / 60.0, 2)
+    if security:
+        data["lp_lock"] = {
+            "pct_locked": security.get("lp_locked_pct"),
+            "source": security.get("lp_source"),
+        }
+        data["onchain"] = {
+            "mint_authority_revoked": security.get("mint_authority_revoked"),
+            "freeze_authority_revoked": security.get("freeze_authority_revoked"),
+            "top10_holders_pct": security.get("top10_holders_pct"),
+        }
+    return guard_fired
+
+
+def _v106_persist(fields):
+    def _run():
+        try:
+            base, tok = _v100_upstash_conf()
+            if not base or not tok:
+                return
+            key = "reliability2:" + time.strftime("%Y%m%d", time.gmtime())
+            for field in fields:
+                _v100_call(base, tok, "/hincrby/" + key + "/" + field + "/1", timeout=5)
+        except Exception:
+            pass
+    _v106_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v106_record(status, latency_ms, kind, completeness, guard_fired, token):
+    if _V106_STATS["since_boot_at"] is None:
+        _V106_STATS["since_boot_at"] = int(time.time())
+    _V106_STATS["total"] += 1
+    _V106_STATS[kind] += 1
+    if guard_fired:
+        _V106_STATS["guard_fired"] += 1
+    lat = _V106_STATS["latency_ms"]
+    lat.append(round(latency_ms, 1))
+    if len(lat) > 500:
+        del lat[: len(lat) - 500]
+    _V106_STATS["recent"].append({
+        "ts": int(time.time()), "token": token, "status": status,
+        "kind": kind, "latency_ms": round(latency_ms, 1),
+        "completeness": completeness, "guard_fired": guard_fired,
+    })
+    if len(_V106_STATS["recent"]) > 50:
+        del _V106_STATS["recent"][: len(_V106_STATS["recent"]) - 50]
+    fields = ["total", kind]
+    if guard_fired:
+        fields.append("guard_fired")
+    _v106_persist(fields)
+
+
+def _v106_report():
+    total = _V106_STATS["total"]
+    lat = sorted(_V106_STATS["latency_ms"])
+    def _pct(p):
+        if not lat:
+            return None
+        idx = int(round((p / 100.0) * (len(lat) - 1)))
+        return lat[max(0, min(len(lat) - 1, idx))]
+    today = {}
+    try:
+        base, tok = _v100_upstash_conf()
+        if base and tok:
+            key = "reliability2:" + time.strftime("%Y%m%d", time.gmtime())
+            raw = _v100_call(base, tok, "/hgetall/" + key, timeout=5) or []
+            if isinstance(raw, list):
+                for i in range(0, len(raw) - 1, 2):
+                    try:
+                        today[str(raw[i])] = int(raw[i + 1])
+                    except Exception:
+                        today[str(raw[i])] = raw[i + 1]
+    except Exception:
+        today = {"error": "upstash_read_failed"}
+    return {
+        "version": VERSION,
+        "schema": "omni-nested-decision",
+        "since_boot_at": _V106_STATS["since_boot_at"],
+        "total": total,
+        "ok": _V106_STATS["ok"],
+        "partial": _V106_STATS["partial"],
+        "empty": _V106_STATS["empty"],
+        "error": _V106_STATS["error"],
+        "rate_limited": _V106_STATS["rate_limited"],
+        "ok_rate": round(_V106_STATS["ok"] / total, 4) if total else None,
+        "guard_fired": _V106_STATS["guard_fired"],
+        "latency_ms": {"p50": _pct(50), "p95": _pct(95), "max": lat[-1] if lat else None},
+        "today_upstash": today,
+        "recent": list(reversed(_V106_STATS["recent"][-10:])),
+        "note": "V106 corrected schema. partial = security unavailable, market_only, RPC did not answer, or completeness < 0.8.",
+    }
+
+
+_v106_orig_install = install
+
+
+def install(app, g=None):
+    result = _v106_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V106ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v106-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "omni-schema-normalization-guard-fix"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/reliability":
+                    resp = JSONResponse(_v106_report())
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                started = time.time()
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                latency_ms = (time.time() - started) * 1000.0
+                data = None
+                if body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                    except Exception:
+                        data = None
+
+                if not isinstance(data, dict) or status != 200:
+                    kind = "rate_limited" if status == 429 else ("error" if (status is None or status >= 500) else "empty")
+                    _v106_record(status, latency_ms, kind, 0.0, False, None)
+                    for m in messages:
+                        await send(m)
+                    return
+
+                completeness, missing = _v106_completeness(data)
+                guard_fired = _v106_normalize(data)
+                kind = "partial" if _v106_is_partial(data, completeness) else "ok"
+                data["data_quality"] = {
+                    "completeness": completeness,
+                    "missing_fields": missing,
+                    "reliability": kind,
+                    "latency_ms": round(latency_ms, 1),
+                    "schema": "omni-nested-decision",
+                    "guard_fired": guard_fired,
+                }
+                _v106_record(status, latency_ms, kind, completeness, guard_fired, data.get("token"))
+
+                new_body = json.dumps(data).encode()
+                headers = [(k, v) for k, v in (start.get("headers", []) if start else [])
+                           if k.lower() not in (b"content-length", b"content-encoding", b"etag")]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status, "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V106ASGI):
+            app.inner = _V106ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V106ASGI)
+            mode = "middleware"
+        print("[v106] omni normalization installed mode=" + mode)
+    except Exception as exc:
+        print("[v106] normalization install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
