@@ -2588,3 +2588,193 @@ def install(app, g=None):
     except Exception as exc:
         print("[v109] persistent cache install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V110 APPEND PATCH - RPC probe + cached latency honesty
+# Paste at the END of outcome_v92.py, AFTER the V109 patch.
+# 1) GET /rpc-probe?mint=... calls getAccountInfo,
+#    getTokenSupply, getTokenLargestAccounts separately on the
+#    configured private RPC and on public mainnet, reporting
+#    timing/status/error per method. Never returns the RPC URL
+#    or key, only the host.
+# 2) Cached /omni responses keep original latency in
+#    data_quality.original_latency_ms; latency_ms becomes the
+#    actual serve time of the cached response.
+# ============================================================
+import os as _v110_os
+import threading as _v110_threading
+import urllib.request as _v110_urllib_request
+from urllib.parse import parse_qs as _v110_parse_qs, urlparse as _v110_urlparse
+
+VERSION = "V110"
+
+
+def _v110_rpc_url():
+    for name in ("SOLANA_RPC_URL", "HELIUS_RPC_URL", "HELIUS_URL", "HELIUS_RPC", "RPC_URL", "RPC_SOLANA", "RPC_SOLANA_URL", "SOLANA_RPC", "RPC-SOLANA", "rpc-solana", "rpc_solana"):
+        value = (_v110_os.environ.get(name) or "").strip()
+        if value.startswith("http"):
+            return value, name
+    key = (_v110_os.environ.get("HELIUS_API_KEY") or "").strip()
+    if key:
+        return "https://mainnet.helius-rpc.com/?api-key=" + key, "HELIUS_API_KEY"
+    return "", None
+
+
+def _v110_call(url, method, params, timeout=8):
+    started = time.time()
+    out = {"method": method, "ok": False, "ms": None, "http_status": None, "error": None, "summary": None}
+    try:
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        req = _v110_urllib_request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        with _v110_urllib_request.urlopen(req, timeout=timeout) as resp:
+            out["http_status"] = resp.status
+            data = json.loads(resp.read().decode(errors="ignore") or "{}")
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"]
+            out["error"] = {"code": err.get("code"), "message": str(err.get("message"))[:160]} if isinstance(err, dict) else str(err)[:160]
+        else:
+            result = data.get("result") if isinstance(data, dict) else None
+            out["ok"] = result is not None
+            if method == "getAccountInfo" and isinstance(result, dict):
+                value = result.get("value")
+                info = (((value or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
+                out["summary"] = {
+                    "account_found": value is not None,
+                    "mint_authority_present": info.get("mintAuthority") is not None,
+                    "freeze_authority_present": info.get("freezeAuthority") is not None,
+                    "decimals": info.get("decimals"),
+                }
+            elif method == "getTokenSupply" and isinstance(result, dict):
+                out["summary"] = {"decimals": (result.get("value") or {}).get("decimals")}
+            elif method == "getTokenLargestAccounts" and isinstance(result, dict):
+                out["summary"] = {"accounts_returned": len(result.get("value") or [])}
+    except Exception as exc:
+        out["error"] = {"type": type(exc).__name__, "message": str(exc)[:160]}
+        status = getattr(exc, "code", None)
+        if status:
+            out["http_status"] = status
+    out["ms"] = round((time.time() - started) * 1000, 1)
+    return out
+
+
+def _v110_probe(mint):
+    private_url, env_name = _v110_rpc_url()
+    targets = []
+    if private_url:
+        targets.append(("private", private_url, env_name))
+    targets.append(("public", "https://api.mainnet-beta.solana.com", None))
+    methods = [
+        ("getAccountInfo", [mint, {"encoding": "jsonParsed", "commitment": "confirmed"}]),
+        ("getTokenSupply", [mint, {"commitment": "confirmed"}]),
+        ("getTokenLargestAccounts", [mint, {"commitment": "confirmed"}]),
+    ]
+    results = {}
+
+    def run(label, url, method, params):
+        results.setdefault(label, {})[method] = _v110_call(url, method, params)
+
+    threads = []
+    for label, url, _ in targets:
+        for method, params in methods:
+            thread = _v110_threading.Thread(target=run, args=(label, url, method, params), daemon=True)
+            thread.start()
+            threads.append(thread)
+    for thread in threads:
+        thread.join(timeout=12)
+
+    report = {"ok": True, "version": VERSION, "mint": mint, "targets": {}}
+    for label, url, source_env in targets:
+        report["targets"][label] = {
+            "host": _v110_urlparse(url).hostname,
+            "env_name": source_env,
+            "methods": results.get(label, {}),
+        }
+    if not private_url:
+        report["targets"]["private"] = {"host": None, "env_name": None, "error": "no private RPC env found"}
+    return report
+
+
+_v110_orig_install = install
+
+
+def install(app, g=None):
+    result = _v110_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V110ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v110-health", "/rpc-probe"):
+                    if path == "/v110-health":
+                        resp = JSONResponse({"ok": True, "version": VERSION, "feature": "rpc-probe"})
+                        await resp(scope, receive, send)
+                        return
+                    qs = (scope.get("query_string") or b"").decode(errors="ignore")
+                    values = _v110_parse_qs(qs).get("mint") or []
+                    mint = values[0].strip() if values else "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+                    try:
+                        import asyncio as _asyncio
+                        report = await _asyncio.get_event_loop().run_in_executor(None, _v110_probe, mint)
+                    except Exception as exc:
+                        report = {"ok": False, "version": VERSION, "error": type(exc).__name__ + ": " + str(exc)[:160]}
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                started = time.time()
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+
+                if status == 200 and body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                        dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+                        if dq.get("cached"):
+                            if "original_latency_ms" not in dq and dq.get("latency_ms") is not None:
+                                dq["original_latency_ms"] = dq["latency_ms"]
+                            dq["latency_ms"] = round((time.time() - started) * 1000, 1)
+                            data["data_quality"] = dq
+                            body = json.dumps(data).encode()
+                            headers = [(k, v) for k, v in (start.get("headers") or []) if k.lower() != b"content-length"]
+                            headers.append((b"content-length", str(len(body)).encode()))
+                            await send({"type": "http.response.start", "status": 200, "headers": headers})
+                            await send({"type": "http.response.body", "body": body})
+                            return
+                    except Exception:
+                        pass
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V110ASGI):
+            app.inner = _V110ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V110ASGI)
+            mode = "middleware"
+        print("[v110] rpc probe installed mode=" + mode)
+    except Exception as exc:
+        print("[v110] rpc probe install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
