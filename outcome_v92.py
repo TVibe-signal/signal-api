@@ -3080,3 +3080,188 @@ def install(app, g=None):
     except Exception as exc:
         print("[v111] auto-calibration install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V112 APPEND PATCH - Stale-if-error omni serving
+# Paste at the END of outcome_v92.py, AFTER the V111 patch.
+# Problem: DexScreener 429 can still produce Error 503 on /home
+# when the 5-minute cache has expired. Users get nothing.
+# Fix: every successful verdict is also stored as last-good in
+# Upstash for 24h (omnicache:last:<mint>). If upstream returns
+# non-200 or an error body, serve last-good with stale labels,
+# filter.pass forced false, valid_for_s 0. Never invents data.
+# ============================================================
+import threading as _v112_threading
+import urllib.request as _v112_urllib_request
+from urllib.parse import parse_qs as _v112_parse_qs
+
+VERSION = "V112"
+_V112_LAST_GOOD_TTL = 86400
+_V112_STATS = {"stored": 0, "served_stale_if_error": 0, "no_last_good": 0}
+
+
+def _v112_mint(scope):
+    try:
+        qs = (scope.get("query_string") or b"").decode(errors="ignore")
+        values = _v112_parse_qs(qs).get("mint") or []
+        return values[0].strip() if values else None
+    except Exception:
+        return None
+
+
+def _v112_store_last_good(mint, data):
+    def _run():
+        try:
+            base, tok = _v100_upstash_conf()
+            if not base or not tok:
+                return
+            envelope = {"stored_at": time.time(), "data": data}
+            payload = json.dumps(["SET", "omnicache:last:" + mint, json.dumps(envelope), "EX", str(_V112_LAST_GOOD_TTL)]).encode()
+            req = _v112_urllib_request.Request(
+                base,
+                data=payload,
+                headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with _v112_urllib_request.urlopen(req, timeout=8) as resp:
+                resp.read()
+            _V112_STATS["stored"] += 1
+        except Exception:
+            pass
+    _v112_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v112_load_last_good(mint):
+    try:
+        base, tok = _v100_upstash_conf()
+        if not base or not tok:
+            return None
+        raw = _v100_call(base, tok, "/get/omnicache:last:" + mint, timeout=6)
+        if isinstance(raw, str) and raw:
+            envelope = json.loads(raw)
+            if isinstance(envelope, dict) and isinstance(envelope.get("data"), dict):
+                return envelope
+    except Exception:
+        return None
+    return None
+
+
+def _v112_stale_body(envelope, upstream_status):
+    data = json.loads(json.dumps(envelope["data"]))
+    stored_at = float(envelope.get("stored_at") or time.time())
+    age = max(0.0, time.time() - stored_at)
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    dq["cached"] = True
+    dq["cache_age_s"] = round(age, 1)
+    dq["cache_source"] = "last_good_upstash"
+    dq["reliability"] = "partial"
+    data["data_quality"] = dq
+    data["cache"] = {
+        "age_s": round(age, 1),
+        "ttl_s": _V112_LAST_GOOD_TTL,
+        "valid_for_s": 0,
+        "stale": True,
+        "source": "last_good_upstash",
+        "upstream_status": upstream_status,
+        "note": "Upstream failed. Showing last good verdict for display only. Re-check before gating size.",
+    }
+    warning = "Upstream rate-limited or unavailable; showing last good verdict from %ds ago" % int(age)
+    unknowns = data.get("unknowns") if isinstance(data.get("unknowns"), list) else []
+    if warning not in unknowns:
+        data["unknowns"] = [warning] + unknowns
+    filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+    filt["pass"] = False
+    filt["valid_for_s"] = 0
+    reasons = filt.get("reasons") if isinstance(filt.get("reasons"), list) else []
+    if "stale_if_error_cache" not in reasons:
+        filt["reasons"] = reasons + ["stale_if_error_cache"]
+    data["filter"] = filt
+    return json.dumps(data).encode()
+
+
+_v112_orig_install = install
+
+
+def install(app, g=None):
+    result = _v112_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V112ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v112-health",):
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "stale-if-error", "stats": dict(_V112_STATS)})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                mint = _v112_mint(scope)
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+
+                data = None
+                if body:
+                    try:
+                        parsed = json.loads(body.decode(errors="ignore"))
+                        if isinstance(parsed, dict):
+                            data = parsed
+                    except Exception:
+                        data = None
+
+                if mint and status == 200 and data and data.get("verdict"):
+                    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+                    if not dq.get("cached"):
+                        _v112_store_last_good(mint, data)
+                    for m in messages:
+                        await send(m)
+                    return
+
+                upstream_failed = status != 200 or not data or not data.get("verdict")
+                if mint and upstream_failed:
+                    envelope = None
+                    try:
+                        import asyncio as _asyncio
+                        envelope = await _asyncio.get_event_loop().run_in_executor(None, _v112_load_last_good, mint)
+                    except Exception:
+                        envelope = None
+                    if envelope:
+                        _V112_STATS["served_stale_if_error"] += 1
+                        stale_body = _v112_stale_body(envelope, status)
+                        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(stale_body)).encode()), (b"x-tvibe-cache", b"stale-if-error")]})
+                        await send({"type": "http.response.body", "body": stale_body})
+                        return
+                    _V112_STATS["no_last_good"] += 1
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V112ASGI):
+            app.inner = _V112ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V112ASGI)
+            mode = "middleware"
+        print("[v112] stale-if-error installed mode=" + mode)
+    except Exception as exc:
+        print("[v112] stale-if-error install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
