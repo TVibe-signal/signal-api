@@ -1143,3 +1143,123 @@ def install(app, g=None):
     except Exception as exc:
         print("[v102] intercept failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V103 APPEND PATCH - Hype guard applied to live /omni
+# Paste at the END of outcome_v92.py, AFTER the V102 patch.
+# Evidence (ledger, resolved n=5491):
+#   OK + new_pair        62/63 bad, median -99.3%
+#   OK + high_activity   47/50 bad, median -99.9%
+#   OK + high_turnover   30/31 bad, median -99.8%
+#   OK + dip_absorbed    22/23 bad, median -99.7%
+#   OK + very_new_pair   21/22 bad, median -99.8%
+# Rule: verdict ok + any hard hype flag -> downgrade to caution.
+# volume_spike / extreme_volume_spike excluded: only ~65% bad
+# inside OK, too weak for a hard guard.
+# Original verdict preserved in original_verdict + guard_applied.
+# ============================================================
+
+VERSION = "V103"
+_V103_HARD_FLAGS = (
+    "new_pair", "very_new_pair", "brand_new_pair",
+    "high_activity", "high_turnover", "extreme_turnover",
+    "dip_absorbed", "strong_momentum", "late_entry_risk",
+)
+
+
+def _v103_apply_guard(data):
+    if not isinstance(data, dict):
+        return False
+    verdict = str(data.get("verdict") or "").lower()
+    if verdict != "ok":
+        return False
+    flags = data.get("flags")
+    if not isinstance(flags, list):
+        return False
+    matched = [f for f in flags if isinstance(f, str) and f in _V103_HARD_FLAGS]
+    if not matched:
+        return False
+    data["original_verdict"] = "ok"
+    data["verdict"] = "caution"
+    if str(data.get("action") or "").lower() in ("ok", "pass", "buy", "hold", ""):
+        data["action"] = "review"
+    decision = data.get("decision")
+    if isinstance(decision, dict) and str(decision.get("verdict") or "").lower() == "ok":
+        decision["original_verdict"] = "ok"
+        decision["verdict"] = "caution"
+    data["guard_applied"] = {
+        "rule": "hype_guard_v103",
+        "matched_flags": matched,
+        "from": "ok",
+        "to": "caution",
+        "evidence": "In 5,491 resolved TVibe checks, OK tokens carrying these hype/new-pair flags died 94-98% of the time with median price change near -99%.",
+    }
+    return True
+
+
+_v103_orig_install = install
+
+
+def install(app, g=None):
+    result = _v103_orig_install(app, g)
+    try:
+        from fastapi import Request
+        from fastapi.responses import JSONResponse
+
+        class _V103ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v103-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "hype-guard-live", "hard_flags": list(_V103_HARD_FLAGS)})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                if start is None or start.get("status") != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                try:
+                    data = json.loads(body.decode(errors="ignore"))
+                except Exception:
+                    data = None
+                if not isinstance(data, dict) or not _v103_apply_guard(data):
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = json.dumps(data).encode()
+                headers = [(k, v) for k, v in start.get("headers", [])
+                           if k.lower() not in (b"content-length", b"content-encoding", b"etag")]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": start["status"], "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V103ASGI):
+            app.inner = _V103ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V103ASGI)
+            mode = "middleware"
+        print("[v103] hype guard installed mode=" + mode + " on /omni")
+    except Exception as exc:
+        print("[v103] guard install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
