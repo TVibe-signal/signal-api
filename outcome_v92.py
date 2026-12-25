@@ -2244,3 +2244,149 @@ def install(app, g=None):
     except Exception as exc:
         print("[v107] cache/home install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V108 APPEND PATCH - Stale-labelled cache policy
+# Paste at the END of outcome_v92.py, AFTER the V107 patch.
+# Problem: V107 cached caution verdicts for valid_for_s=30s.
+# Correct for agent gating, useless for humans: by the time a
+# user screenshots and taps again, the 13s RPC timeout repeats.
+# V108 outermost cache: partial 300s, caution 180s, ok 120s,
+# avoid 60s. Anything older than filter.valid_for_s is served
+# with cache.stale=true and age labelled. valid_for_s itself
+# is never extended.
+# ============================================================
+from urllib.parse import parse_qs as _v108_parse_qs
+
+VERSION = "V108"
+_V108_CACHE = {}
+_V108_STATS = {"hits": 0, "stale_hits": 0, "misses": 0, "stores": 0}
+
+
+def _v108_mint(scope):
+    try:
+        qs = (scope.get("query_string") or b"").decode(errors="ignore")
+        values = _v108_parse_qs(qs).get("mint") or []
+        return values[0].strip() if values else None
+    except Exception:
+        return None
+
+
+def _v108_ttl(data):
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    verdict = str(data.get("verdict") or "").lower()
+    if dq.get("reliability") == "partial":
+        return 300.0
+    if verdict == "ok":
+        return 120.0
+    if verdict == "avoid":
+        return 60.0
+    return 180.0
+
+
+_v108_orig_install = install
+
+
+def install(app, g=None):
+    result = _v108_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V108ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v108-health", "/cache-stats"):
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "stale-labelled-cache", "cache": dict(_V108_STATS), "cached_mints": len(_V108_CACHE)})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+
+                mint = _v108_mint(scope)
+                now = time.time()
+                if mint:
+                    hit = _V108_CACHE.get(mint)
+                    if hit and hit["expires_at"] > now:
+                        age = now - hit["stored_at"]
+                        stale = age > hit["valid_for_s"]
+                        _V108_STATS["hits"] += 1
+                        if stale:
+                            _V108_STATS["stale_hits"] += 1
+                        try:
+                            data = json.loads(hit["body"].decode(errors="ignore"))
+                            dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+                            dq["cached"] = True
+                            dq["cache_age_s"] = round(age, 1)
+                            data["data_quality"] = dq
+                            data["cache"] = {
+                                "age_s": round(age, 1),
+                                "ttl_s": hit["ttl_s"],
+                                "valid_for_s": hit["valid_for_s"],
+                                "stale": stale,
+                                "note": "Stale means older than filter.valid_for_s. Display only, re-check before gating size." if stale else "Within filter.valid_for_s.",
+                            }
+                            body = json.dumps(data).encode()
+                        except Exception:
+                            body = hit["body"]
+                        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"x-tvibe-cache", b"stale-hit" if stale else b"hit")]})
+                        await send({"type": "http.response.body", "body": body})
+                        return
+                    _V108_STATS["misses"] += 1
+
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+
+                if mint and status == 200 and body:
+                    try:
+                        data = json.loads(body.decode(errors="ignore"))
+                        if data.get("verdict"):
+                            filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+                            valid_for = filt.get("valid_for_s")
+                            valid_for = float(valid_for) if isinstance(valid_for, (int, float)) else 60.0
+                            ttl = _v108_ttl(data)
+                            _V108_CACHE[mint] = {
+                                "body": body,
+                                "stored_at": time.time(),
+                                "expires_at": time.time() + ttl,
+                                "ttl_s": ttl,
+                                "valid_for_s": valid_for,
+                            }
+                            _V108_STATS["stores"] += 1
+                            if len(_V108_CACHE) > 200:
+                                oldest = sorted(_V108_CACHE.items(), key=lambda kv: kv[1]["stored_at"])[:50]
+                                for key, _ in oldest:
+                                    _V108_CACHE.pop(key, None)
+                    except Exception:
+                        pass
+
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V108ASGI):
+            app.inner = _V108ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V108ASGI)
+            mode = "middleware"
+        print("[v108] stale-labelled cache installed mode=" + mode)
+    except Exception as exc:
+        print("[v108] cache install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
