@@ -668,3 +668,101 @@ def install(app, g=None):
     except Exception as exc:
         print("[v100] install failed: " + str(exc))
     return result
+# ============================================================
+# TVibe V100.1 FIX - ASGI intercept for V100 routes
+# Paste this whole block at the END of outcome_v92.py, AFTER V100.
+# Reason: route registration alone returned plain Not Found live
+# for /v92-health in the past, which is why V97 intercepts at
+# ASGI level. V100 routes need the same treatment.
+# ============================================================
+
+_v1001_orig_install = install
+
+
+def install(app, g=None):
+    result = _v1001_orig_install(app, g)
+    try:
+        from fastapi import Request
+        from fastapi.responses import JSONResponse
+
+        def _min_n(request):
+            try:
+                value = int(request.query_params.get("min_n") or 30)
+            except Exception:
+                value = 30
+            return max(1, min(1000, value))
+
+        async def _health(request):
+            return JSONResponse({"ok": True, "version": VERSION, "feature": "full-upstash-mining", "via": "asgi-intercept"})
+
+        async def _datamap(request):
+            try:
+                return JSONResponse(_v100_data_map())
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": "datamap_unavailable", "detail": str(exc), "version": VERSION},
+                    status_code=503,
+                )
+
+        async def _insights(request):
+            try:
+                return JSONResponse(_v100_insights(_v100_fetch_ledger(), min_n=_min_n(request)))
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": "ledger_unavailable", "detail": str(exc), "version": VERSION},
+                    status_code=503,
+                )
+
+        async def _deep(request):
+            try:
+                return JSONResponse(_v100_deep(_v100_fetch_ledger(), min_n=_min_n(request)))
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": "ledger_unavailable", "detail": str(exc), "version": VERSION},
+                    status_code=503,
+                )
+
+        async def _proof(request):
+            try:
+                return JSONResponse(_v100_proof(_v100_fetch_ledger()))
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": "ledger_unavailable", "detail": str(exc), "version": VERSION},
+                    status_code=503,
+                )
+
+        _handlers = {
+            "/v100-health": _health,
+            "/data-map": _datamap,
+            "/ledger-insights": _insights,
+            "/ledger-deep": _deep,
+            "/proof-pack": _proof,
+        }
+
+        class _V100ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                if scope.get("type") == "http" and scope.get("method") == "GET":
+                    handler = _handlers.get(scope.get("path") or "")
+                    if handler is not None:
+                        req = Request(scope, receive=receive)
+                        resp = await handler(req)
+                        await resp(scope, receive, send)
+                        return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V100ASGI):
+            app.inner = _V100ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V100ASGI)
+            mode = "middleware"
+        print("[v100.1] ASGI intercept installed mode=" + mode)
+    except Exception as exc:
+        print("[v100.1] intercept failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
