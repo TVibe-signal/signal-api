@@ -3479,3 +3479,234 @@ def install(app, g=None):
     except Exception as exc:
         print("[v113] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V114 APPEND PATCH - Caution split + proof clean
+# Paste at the END of outcome_v92.py, AFTER the V113 patch.
+# Evidence driving this (V113 data-loop, 2026-12-26):
+# 1) Post-era CAUTION is 85.1% of high-signal rows and its
+#    bad-rate (60.6%) matches the base rate (59.0%), so the
+#    verdict carries almost no information in the middle.
+# 2) Home proof line says OK ended bad 41.5%, but walk-forward
+#    excluding suspect labels says 25.0%. Suspect abandoned
+#    labels are dragging the public proof down.
+# Read-only routes, scoring and home text unchanged:
+#   /v114-health
+#   /caution-split   CAUTION by risk band, best score cut,
+#                    liquidity bands, flag separation
+#   /proof-clean     dirty vs clean proof numbers side by side
+#                    plus a suggested replacement proof line
+# ============================================================
+VERSION = "V114"
+_V114_ERA_CUT = "2026-12-05"
+
+
+def _v114_rate(rows):
+    n = len(rows)
+    bad = sum(1 for e in rows if _v100_is_bad(e))
+    return {"n": n, "bad": bad, "bad_rate": round(bad / n, 4) if n else None}
+
+
+def _v114_post_rows(entries, exclude_suspect=True):
+    rows = _v101_resolved(entries)
+    rows = [e for e in rows if (_v100_day(e) or "") >= _V114_ERA_CUT]
+    if exclude_suspect:
+        rows = [e for e in rows if not _v113_is_suspect(e)]
+    return rows
+
+
+def _v114_by_verdict(rows):
+    out = {"base": _v114_rate(rows)}
+    for verdict in ("ok", "caution", "avoid"):
+        out[verdict] = _v114_rate(
+            [e for e in rows if str(e.get("verdict") or "").lower() == verdict]
+        )
+    return out
+
+
+def _v114_proof_clean(entries):
+    dirty = _v114_post_rows(entries, exclude_suspect=False)
+    clean = _v114_post_rows(entries, exclude_suspect=True)
+    suspect = [e for e in dirty if _v113_is_suspect(e)]
+    suspect_by_verdict = {}
+    for e in suspect:
+        v = str(e.get("verdict") or "unknown").lower()
+        suspect_by_verdict[v] = suspect_by_verdict.get(v, 0) + 1
+    all_resolved = _v101_resolved(entries)
+    all_clean_resolved = [e for e in all_resolved if not _v113_is_suspect(e)]
+    clean_stats = _v114_by_verdict(clean)
+
+    def pct(rate):
+        return ("%.1f%%" % (rate * 100)) if rate is not None else "n/a"
+
+    suggested = (
+        "Measured, not promised. %d resolved checks in the ledger "
+        "(suspect labels excluded). Since Dec 5, tokens marked OK ended bad "
+        "%s of the time (n=%d) vs %s base rate. Tokens marked AVOID ended bad "
+        "%s (n=%d). No verdict makes a token safe."
+        % (
+            len(all_clean_resolved),
+            pct(clean_stats["ok"]["bad_rate"]),
+            clean_stats["ok"]["n"],
+            pct(clean_stats["base"]["bad_rate"]),
+            pct(clean_stats["avoid"]["bad_rate"]),
+            clean_stats["avoid"]["n"],
+        )
+    )
+    return {
+        "version": VERSION,
+        "era_cut": _V114_ERA_CUT,
+        "suspect_excluded_post_era": len(suspect),
+        "suspect_by_verdict": suspect_by_verdict,
+        "dirty_including_suspect": _v114_by_verdict(dirty),
+        "clean_excluding_suspect": clean_stats,
+        "all_resolved": len(all_resolved),
+        "all_resolved_excluding_suspect": len(all_clean_resolved),
+        "suggested_proof_line": suggested,
+        "note": "Suspect = abandoned + no price data + liquidity over $100k at check time. Excluding them is a label-quality correction, disclosed in the line itself.",
+    }
+
+
+def _v114_caution_split(entries):
+    rows = _v114_post_rows(entries, exclude_suspect=True)
+    caution = [e for e in rows if str(e.get("verdict") or "").lower() == "caution"]
+    scored = [(s, e) for e in caution for s in [_v100_score(e)] if s is not None]
+
+    bands = [(0, 4), (5, 9), (10, 14), (15, 19), (20, 24), (25, 29), (30, 39), (40, 49), (50, 100)]
+    by_band = []
+    for lo, hi in bands:
+        subset = [e for s, e in scored if lo <= s <= hi]
+        if subset:
+            item = {"risk_band": "%d-%d" % (lo, hi)}
+            item.update(_v114_rate(subset))
+            item["share_of_caution"] = round(len(subset) / len(caution), 4) if caution else None
+            by_band.append(item)
+
+    best = None
+    safest = None
+    for t in range(2, 61):
+        low = [e for s, e in scored if s <= t]
+        high = [e for s, e in scored if s > t]
+        if len(low) < 50 or len(high) < 50:
+            continue
+        low_rate = _v114_rate(low)
+        high_rate = _v114_rate(high)
+        diff = round(high_rate["bad_rate"] - low_rate["bad_rate"], 4)
+        cand = {
+            "cut_risk_score_lte": t,
+            "low_side": low_rate,
+            "high_side": high_rate,
+            "bad_rate_gap": diff,
+        }
+        if best is None or diff > best["bad_rate_gap"]:
+            best = cand
+        if low_rate["bad_rate"] <= 0.45:
+            if safest is None or low_rate["n"] > safest["low_side"]["n"]:
+                safest = cand
+
+    liq_bands = [
+        ("under_10k", 0, 10000),
+        ("10k_50k", 10000, 50000),
+        ("50k_100k", 50000, 100000),
+        ("100k_500k", 100000, 500000),
+        ("over_500k", 500000, None),
+    ]
+    by_liquidity = []
+    for label, lo, hi in liq_bands:
+        subset = []
+        for e in caution:
+            liq = _v100_num(e.get("liquidity_usd"))
+            if liq is None:
+                continue
+            if liq >= lo and (hi is None or liq < hi):
+                subset.append(e)
+        if subset:
+            item = {"liquidity_band": label}
+            item.update(_v114_rate(subset))
+            by_liquidity.append(item)
+
+    flag_rows = {}
+    for e in caution:
+        flags = e.get("flags")
+        if isinstance(flags, list):
+            for f in flags:
+                flag_rows.setdefault(str(f), []).append(e)
+    flag_separation = []
+    for flag, subset in flag_rows.items():
+        if len(subset) < 30 or len(subset) > len(caution) - 30:
+            continue
+        with_flag = _v114_rate(subset)
+        subset_ids = {id(e) for e in subset}
+        without = _v114_rate([e for e in caution if id(e) not in subset_ids])
+        flag_separation.append({
+            "flag": flag,
+            "with_flag": with_flag,
+            "without_flag_bad_rate": without["bad_rate"],
+            "gap": round(with_flag["bad_rate"] - without["bad_rate"], 4),
+        })
+    flag_separation.sort(key=lambda x: abs(x["gap"]), reverse=True)
+
+    return {
+        "version": VERSION,
+        "era_cut": _V114_ERA_CUT,
+        "suspect_labels_excluded": True,
+        "post_era_n": len(rows),
+        "caution": _v114_rate(caution),
+        "caution_share_of_post_era": round(len(caution) / len(rows), 4) if rows else None,
+        "by_risk_band": by_band,
+        "best_score_cut": best,
+        "safest_score_cut": safest,
+        "by_liquidity": by_liquidity,
+        "flag_separation_top": flag_separation[:12],
+        "note": "A useful split needs a wide bad-rate gap with real n on both sides. Small gaps mean CAUTION cannot be split by score alone.",
+    }
+
+
+_v114_orig_install = install
+
+
+def install(app, g=None):
+    result = _v114_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V114ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v114-health", "/caution-split", "/proof-clean"):
+                    if path == "/v114-health":
+                        resp = JSONResponse({"ok": True, "version": VERSION, "feature": "caution-split-proof-clean"})
+                        await resp(scope, receive, send)
+                        return
+                    try:
+                        import asyncio as _asyncio
+
+                        def _report():
+                            entries = _v100_fetch_ledger()
+                            if path == "/caution-split":
+                                return _v114_caution_split(entries)
+                            return _v114_proof_clean(entries)
+
+                        report = await _asyncio.get_event_loop().run_in_executor(None, _report)
+                    except Exception as exc:
+                        report = {"ok": False, "version": VERSION, "error": type(exc).__name__ + ": " + str(exc)[:160]}
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V114ASGI):
+            app.inner = _V114ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V114ASGI)
+            mode = "middleware"
+        print("[v114] caution split + proof clean installed mode=" + mode)
+    except Exception as exc:
+        print("[v114] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
