@@ -3265,3 +3265,217 @@ def install(app, g=None):
     except Exception as exc:
         print("[v112] stale-if-error install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V113 APPEND PATCH - Data quality audit + walk-forward
+# Paste at the END of outcome_v92.py, AFTER the V112 patch.
+# Takes the useful part of generic data/training advice and
+# applies it at TVibe scale. No LLM fine-tune: labels still
+# contain suspect abandoned rows, so first measure how much
+# of the ledger is high-signal, then validate verdict ordering
+# across time folds (walk-forward) instead of pooled averages.
+# Routes:
+#   /v113-health
+#   /data-quality   completeness, duplicates, suspect labels,
+#                   high-signal share
+#   /walk-forward   post-era time folds, verdict ordering check
+#   /data-loop      both plus auto-calibration state
+# ============================================================
+VERSION = "V113"
+_V113_ERA_CUT = "2026-12-05"
+
+
+def _v113_is_suspect(e):
+    outcome = str(e.get("outcome") or e.get("outcome_24h") or "").lower()
+    return (
+        outcome == "abandoned"
+        and _v100_num(e.get("price_chg_24h_plus")) is None
+        and (_v100_num(e.get("liquidity_usd")) or 0) > 100000
+    )
+
+
+def _v113_data_quality(entries):
+    clean = _v100_clean_entries(entries)
+    resolved = [e for e in clean if _v100_is_resolved(e)]
+    total = len(clean)
+
+    def pct(n):
+        return round(n / total, 4) if total else None
+
+    seen = {}
+    duplicate_extra = 0
+    for e in clean:
+        key = (str(e.get("mint") or ""), _v100_day(e) or "")
+        if key[0] and key in seen:
+            duplicate_extra += 1
+        seen[key] = seen.get(key, 0) + 1
+
+    missing = {
+        "mint": sum(1 for e in clean if not e.get("mint")),
+        "verdict": sum(1 for e in clean if not e.get("verdict")),
+        "risk_score": sum(1 for e in clean if _v100_score(e) is None),
+        "liquidity_usd": sum(1 for e in clean if _v100_num(e.get("liquidity_usd")) is None),
+        "price_usd": sum(1 for e in clean if _v100_num(e.get("price_usd")) is None),
+        "flags_not_list": sum(1 for e in clean if not isinstance(e.get("flags"), list)),
+        "day": sum(1 for e in clean if not _v100_day(e)),
+    }
+    suspect = [e for e in resolved if _v113_is_suspect(e)]
+
+    def high_signal(rows):
+        return [
+            e for e in rows
+            if _v100_is_resolved(e)
+            and str(e.get("verdict") or "").lower() in ("ok", "caution", "avoid")
+            and _v100_score(e) is not None
+            and _v100_num(e.get("liquidity_usd")) is not None
+            and not _v113_is_suspect(e)
+        ]
+
+    hs_all = high_signal(clean)
+    post = [e for e in clean if (_v100_day(e) or "") >= _V113_ERA_CUT]
+    hs_post = high_signal(post)
+    outcomes = {}
+    for e in resolved:
+        key = str(e.get("outcome") or e.get("outcome_24h") or "unknown")
+        outcomes[key] = outcomes.get(key, 0) + 1
+
+    return {
+        "version": VERSION,
+        "total_clean_entries": total,
+        "resolved": len(resolved),
+        "resolved_share": pct(len(resolved)),
+        "pending_or_unresolved": total - len(resolved),
+        "duplicate_mint_day_extra": duplicate_extra,
+        "missing": missing,
+        "missing_share": {k: pct(v) for k, v in missing.items()},
+        "suspect_labels": len(suspect),
+        "suspect_share_of_resolved": round(len(suspect) / len(resolved), 4) if resolved else None,
+        "high_signal": {
+            "definition": "resolved + known verdict + numeric risk + numeric liquidity + not suspect label",
+            "all_eras_n": len(hs_all),
+            "all_eras_share_of_total": pct(len(hs_all)),
+            "post_era_n": len(hs_post),
+            "post_era_total": len(post),
+            "post_era_share": round(len(hs_post) / len(post), 4) if post else None,
+        },
+        "by_outcome": dict(sorted(outcomes.items(), key=lambda kv: -kv[1])),
+        "note": "Train or tune only on high-signal rows. Suspect labels are data-fetch failures counted as death.",
+    }
+
+
+def _v113_rate(rows):
+    n = len(rows)
+    bad = sum(1 for e in rows if _v100_is_bad(e))
+    return {"n": n, "bad_rate": round(bad / n, 4) if n else None}
+
+
+def _v113_walk_forward(entries, folds=4):
+    rows = _v101_resolved(entries)
+    dated = [(_v100_day(e), e) for e in rows]
+    dated = [(d, e) for d, e in dated if d and d >= _V113_ERA_CUT and not _v113_is_suspect(e)]
+    days = sorted({d for d, _ in dated})
+    if not days:
+        return {"version": VERSION, "error": "no_post_era_rows"}
+    fold_size = max(1, (len(days) + folds - 1) // folds)
+    out_folds = []
+    ordering_holds = 0
+    ordering_checked = 0
+    for i in range(0, len(days), fold_size):
+        fold_days = days[i:i + fold_size]
+        subset = [e for d, e in dated if d in set(fold_days)]
+        by_verdict = {}
+        for verdict in ("ok", "caution", "avoid"):
+            by_verdict[verdict] = _v113_rate(
+                [e for e in subset if str(e.get("verdict") or "").lower() == verdict]
+            )
+        rates = [by_verdict[v]["bad_rate"] for v in ("ok", "caution", "avoid")]
+        ns = [by_verdict[v]["n"] for v in ("ok", "caution", "avoid")]
+        holds = None
+        if all(r is not None for r in rates) and min(ns) >= 20:
+            holds = rates[0] <= rates[1] <= rates[2]
+            ordering_checked += 1
+            if holds:
+                ordering_holds += 1
+        out_folds.append({
+            "from": fold_days[0],
+            "to": fold_days[-1],
+            "n": len(subset),
+            "base": _v113_rate(subset),
+            "by_verdict": by_verdict,
+            "verdict_ordering_holds": holds,
+        })
+    return {
+        "version": VERSION,
+        "era_cut": _V113_ERA_CUT,
+        "suspect_labels_excluded": True,
+        "folds": out_folds,
+        "ordering": {
+            "checked_folds": ordering_checked,
+            "holds_in_folds": ordering_holds,
+            "meaning": "OK bad-rate <= CAUTION <= AVOID in that time fold, min 20 per verdict",
+        },
+        "note": "If ordering breaks in recent folds, the verdict system is drifting and weights need review before any model training.",
+    }
+
+
+_v113_orig_install = install
+
+
+def install(app, g=None):
+    result = _v113_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V113ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v113-health", "/data-quality", "/walk-forward", "/data-loop"):
+                    if path == "/v113-health":
+                        resp = JSONResponse({"ok": True, "version": VERSION, "feature": "data-quality-walk-forward"})
+                        await resp(scope, receive, send)
+                        return
+                    try:
+                        import asyncio as _asyncio
+
+                        def _report():
+                            entries = _v100_fetch_ledger()
+                            if path == "/data-quality":
+                                return _v113_data_quality(entries)
+                            if path == "/walk-forward":
+                                return _v113_walk_forward(entries)
+                            report = {
+                                "ok": True,
+                                "version": VERSION,
+                                "data_quality": _v113_data_quality(entries),
+                                "walk_forward": _v113_walk_forward(entries),
+                            }
+                            try:
+                                report["auto_calibration_ready"] = _V111_STATE.get("calibration") is not None
+                                report["auto_calibration_runs"] = _V111_STATE.get("runs")
+                            except Exception:
+                                pass
+                            return report
+
+                        report = await _asyncio.get_event_loop().run_in_executor(None, _report)
+                    except Exception as exc:
+                        report = {"ok": False, "version": VERSION, "error": type(exc).__name__ + ": " + str(exc)[:160]}
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V113ASGI):
+            app.inner = _V113ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V113ASGI)
+            mode = "middleware"
+        print("[v113] data quality + walk-forward installed mode=" + mode)
+    except Exception as exc:
+        print("[v113] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
