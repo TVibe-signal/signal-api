@@ -4138,3 +4138,170 @@ def install(app, g=None):
     except Exception as exc:
         print("[v116] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V117 APPEND PATCH - Restore event measurement
+# Paste at the END of outcome_v92.py, AFTER the V116 patch.
+# /tvibe-events returns Not Found live: the route lived in the
+# V95-V97 full files and was lost in the rescue-header restore.
+# Without it the distribution sprint cannot be measured.
+# Restores:
+#   POST /tvibe-event?name=landing_view|copy_summary|...
+#   GET  /tvibe-events   totals + today (Asia/Ho_Chi_Minh)
+# Counters persist in Upstash hashes, so deploys no longer
+# reset them. /home fires landing_view, check_run,
+# example_click and copy_summary.
+# Routes: /v117-health
+# ============================================================
+import threading as _v117_threading
+from urllib.parse import parse_qs as _v117_parse_qs
+
+VERSION = "V117"
+_V117_EVENTS = ("landing_view", "check_run", "example_click", "copy_summary", "pro_view", "share_x")
+_V117_SCRIPT = (
+    "<script>(function(){"
+    "function fire(n){try{fetch('/tvibe-event?name='+n,{method:'POST',keepalive:true}).catch(function(){});}catch(e){}}"
+    "fire('landing_view');"
+    "if(typeof copySummary==='function'){var _oc=copySummary;copySummary=function(){fire('copy_summary');return _oc();};}"
+    "if(typeof example==='function'){var _oe=example;example=function(m){fire('example_click');return _oe(m);};}"
+    "if(typeof check==='function'){var _ok=check;check=function(){fire('check_run');return _ok();};}"
+    "})();</script>"
+)
+
+
+def _v117_today_key():
+    return "tvibe:events:" + time.strftime("%Y%m%d", time.gmtime(time.time() + 7 * 3600))
+
+
+def _v117_increment(name):
+    def _run():
+        try:
+            base, tok = _v100_upstash_conf()
+            if not base or not tok:
+                return
+            for key in ("tvibe:events:total", _v117_today_key()):
+                _v100_call(base, tok, "/hincrby/" + key + "/" + name + "/1", timeout=5)
+        except Exception:
+            pass
+    _v117_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v117_read_hash(base, tok, key):
+    raw = _v100_call(base, tok, "/hgetall/" + key, timeout=5) or []
+    out = {}
+    if isinstance(raw, list):
+        for i in range(0, len(raw) - 1, 2):
+            try:
+                out[str(raw[i])] = int(raw[i + 1])
+            except Exception:
+                out[str(raw[i])] = raw[i + 1]
+    for name in _V117_EVENTS:
+        out.setdefault(name, 0)
+    return out
+
+
+def _v117_report():
+    try:
+        base, tok = _v100_upstash_conf()
+        if not base or not tok:
+            return {"ok": False, "version": VERSION, "error": "upstash_not_configured"}
+        return {
+            "ok": True,
+            "version": VERSION,
+            "today_key": _v117_today_key(),
+            "today": _v117_read_hash(base, tok, _v117_today_key()),
+            "total": _v117_read_hash(base, tok, "tvibe:events:total"),
+            "note": "Counters persist in Upstash and survive deploys. landing_view fires on /home load.",
+        }
+    except Exception as exc:
+        return {"ok": False, "version": VERSION, "error": type(exc).__name__ + ": " + str(exc)[:160]}
+
+
+_v117_orig_install = install
+
+
+def install(app, g=None):
+    result = _v117_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V117ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" and path == "/v117-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "event-measurement"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "POST" and path == "/tvibe-event":
+                    qs = (scope.get("query_string") or b"").decode(errors="ignore")
+                    name = (_v117_parse_qs(qs).get("name") or [""])[0]
+                    if name in _V117_EVENTS:
+                        _v117_increment(name)
+                        resp = JSONResponse({"ok": True, "counted": name})
+                    else:
+                        resp = JSONResponse({"ok": False, "error": "unknown_event"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/tvibe-events":
+                    import asyncio as _asyncio
+                    report = await _asyncio.get_event_loop().run_in_executor(None, _v117_report)
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" or path != "/home":
+                    await self.inner(scope, receive, send)
+                    return
+
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    text = body.decode("utf-8", errors="ignore")
+                    if "/tvibe-event?name=" not in text:
+                        if "</body>" in text:
+                            text = text.replace("</body>", _V117_SCRIPT + "</body>", 1)
+                        else:
+                            text = text + _V117_SCRIPT
+                        new_body = text.encode("utf-8")
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in (start.get("headers", []) if start else [])
+                    if k.lower() not in (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status, "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V117ASGI):
+            app.inner = _V117ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V117ASGI)
+            mode = "middleware"
+        print("[v117] event measurement installed mode=" + mode)
+    except Exception as exc:
+        print("[v117] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
