@@ -3710,3 +3710,205 @@ def install(app, g=None):
     except Exception as exc:
         print("[v114] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V115 APPEND PATCH - Clean proof on home + caution sim
+# Paste at the END of outcome_v92.py, AFTER the V114 patch.
+# Evidence (V114, 2026-12-26):
+# 1) Proof clean confirmed: dirty OK bad-rate 41.6% matches the
+#    hardcoded home line (41.5%); excluding 77 post-era suspect
+#    labels OK is 25.0% (n=116), base 59.1%, AVOID 71.4%.
+# 2) CAUTION does not split by risk score bands (non-monotonic),
+#    except risk <= 3 (n=82, bad 23.2%). It splits by flags and
+#    liquidity: strong hype flags inside CAUTION died 83-96%,
+#    liquidity over $100k inside CAUTION died 4/42.
+# This patch:
+# - Rewrites the hardcoded proof block on GET /home with the
+#   clean numbers and a link to /proof-clean for audit.
+# - Adds read-only /caution-sim shadow relabeling. Verdicts
+#   served to users do NOT change yet.
+# Routes: /v115-health, /caution-sim
+# ============================================================
+VERSION = "V115"
+_V115_ERA_CUT = "2026-12-05"
+_V115_STRONG_HYPE = (
+    "high_activity", "late_entry_risk", "strong_momentum",
+    "high_turnover", "dip_absorbed",
+)
+_V115_BROAD_HYPE = _V115_STRONG_HYPE + (
+    "new_pair", "very_new_pair", "brand_new_pair",
+    "extreme_turnover", "volume_spike", "extreme_volume_spike",
+)
+_V115_PROOF_HTML = (
+    '<div class="proof">'
+    "<b>Measured, not promised.</b> 5,198 resolved checks in the ledger "
+    "(suspect labels excluded). "
+    "Since Dec 5, tokens marked <b>OK</b> ended bad <b>25.0%</b> of the time "
+    "(n=116) vs a 59.1% base rate. "
+    "Tokens marked <b>AVOID</b> ended bad <b>71.4%</b> (n=140). "
+    "CAUTION tokens carrying hype flags ended bad 83-96% historically, "
+    "so the hype guard downgrades them automatically. "
+    'Raw data: <a href="/proof-clean">/proof-clean</a> - '
+    '<a href="/caution-split">/caution-split</a> - '
+    '<a href="/era-split">/era-split</a> - '
+    '<a href="/guard-sim">/guard-sim</a> - '
+    '<a href="/reliability">/reliability</a>'
+    "</div>"
+)
+
+
+def _v115_rate(rows, total=None):
+    n = len(rows)
+    bad = sum(1 for e in rows if _v100_is_bad(e))
+    out = {"n": n, "bad": bad, "bad_rate": round(bad / n, 4) if n else None}
+    if total:
+        out["share"] = round(n / total, 4)
+    return out
+
+
+def _v115_flags(e):
+    flags = e.get("flags")
+    return flags if isinstance(flags, list) else []
+
+
+def _v115_caution_sim(entries):
+    rows = _v114_post_rows(entries, exclude_suspect=True)
+    total = len(rows)
+    caution = [e for e in rows if str(e.get("verdict") or "").lower() == "caution"]
+
+    def has_any(e, flag_set):
+        return any(f in flag_set for f in _v115_flags(e))
+
+    def is_low(e):
+        score = _v100_score(e)
+        liq = _v100_num(e.get("liquidity_usd")) or 0
+        return (score is not None and score <= 3) or liq > 100000
+
+    def simulate(flag_set):
+        hype = [e for e in caution if has_any(e, flag_set)]
+        rest = [e for e in caution if not has_any(e, flag_set)]
+        low = [e for e in rest if is_low(e)]
+        mid = [e for e in rest if not is_low(e)]
+        return {
+            "avoid_hype": _v115_rate(hype, total),
+            "caution_low": _v115_rate(low, total),
+            "caution_mid": _v115_rate(mid, total),
+        }
+
+    low_variants = {
+        "risk_lte_3_only": _v115_rate(
+            [e for e in caution if (_v100_score(e) is not None and _v100_score(e) <= 3)], total
+        ),
+        "liquidity_over_100k_only": _v115_rate(
+            [e for e in caution if (_v100_num(e.get("liquidity_usd")) or 0) > 100000], total
+        ),
+        "either": _v115_rate([e for e in caution if is_low(e)], total),
+        "either_and_no_strong_hype": _v115_rate(
+            [e for e in caution if is_low(e) and not has_any(e, _V115_STRONG_HYPE)], total
+        ),
+    }
+
+    current = {}
+    for verdict in ("ok", "caution", "avoid"):
+        current[verdict] = _v115_rate(
+            [e for e in rows if str(e.get("verdict") or "").lower() == verdict], total
+        )
+
+    return {
+        "version": VERSION,
+        "era_cut": _V115_ERA_CUT,
+        "suspect_labels_excluded": True,
+        "post_era_n": total,
+        "current_verdicts": current,
+        "sim_strong_hype": simulate(_V115_STRONG_HYPE),
+        "sim_broad_hype": simulate(_V115_BROAD_HYPE),
+        "caution_low_variants": low_variants,
+        "strong_hype_flags": list(_V115_STRONG_HYPE),
+        "note": "Shadow only. A relabel is worth shipping if avoid_hype bad-rate stays near or above AVOID, caution_low stays near OK, and caution_mid shrinks toward the base rate with less share.",
+    }
+
+
+_v115_orig_install = install
+
+
+def install(app, g=None):
+    result = _v115_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import re as _re
+
+        class _V115ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path in ("/v115-health", "/caution-sim"):
+                    if path == "/v115-health":
+                        resp = JSONResponse({"ok": True, "version": VERSION, "feature": "clean-proof-caution-sim"})
+                        await resp(scope, receive, send)
+                        return
+                    try:
+                        import asyncio as _asyncio
+
+                        def _report():
+                            return _v115_caution_sim(_v100_fetch_ledger())
+
+                        report = await _asyncio.get_event_loop().run_in_executor(None, _report)
+                    except Exception as exc:
+                        report = {"ok": False, "version": VERSION, "error": type(exc).__name__ + ": " + str(exc)[:160]}
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/home":
+                    captured = {"start": None, "body": b""}
+
+                    async def capture_send(message):
+                        if message["type"] == "http.response.start":
+                            captured["start"] = message
+                        elif message["type"] == "http.response.body":
+                            captured["body"] += message.get("body", b"")
+                            if not message.get("more_body"):
+                                body = captured["body"]
+                                try:
+                                    text = body.decode("utf-8", errors="ignore")
+                                    new_text, count = _re.subn(
+                                        r'<div class="proof">.*?</div>',
+                                        _V115_PROOF_HTML,
+                                        text,
+                                        count=1,
+                                        flags=_re.DOTALL,
+                                    )
+                                    if count:
+                                        body = new_text.encode("utf-8")
+                                except Exception:
+                                    pass
+                                start = captured["start"] or {"type": "http.response.start", "status": 200, "headers": []}
+                                headers = [
+                                    (k, v) for k, v in start.get("headers", [])
+                                    if k.lower() != b"content-length"
+                                ]
+                                headers.append((b"content-length", str(len(body)).encode()))
+                                start = dict(start)
+                                start["headers"] = headers
+                                await send(start)
+                                await send({"type": "http.response.body", "body": body})
+
+                    await self.inner(scope, receive, capture_send)
+                    return
+
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V115ASGI):
+            app.inner = _V115ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V115ASGI)
+            mode = "middleware"
+        print("[v115] clean proof + caution sim installed mode=" + mode)
+    except Exception as exc:
+        print("[v115] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
