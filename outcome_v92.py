@@ -4434,3 +4434,135 @@ def install(app, g=None):
     except Exception as exc:
         print("[v118] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V119 APPEND PATCH - Reply tool for distribution
+# Paste at the END of outcome_v92.py, AFTER the V118 patch
+# (with the _v112_load_last_good name fix applied).
+# Purpose: distribution speed, not a new user feature.
+# Paste a mint, get 3 ready-to-post English X reply variants
+# built from the real /omni verdict. No invented numbers:
+# verdict, risk and main flag come straight from the check.
+# Routes: /reply-tool, /v119-health
+# ============================================================
+
+VERSION = "V119"
+_V119_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TVibe Reply Tool</title>
+<style>
+body{background:#070b12;color:#e8eef7;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:20px}
+.wrap{max-width:760px;margin:0 auto}
+h1{font-size:24px;margin:0 0 6px}
+p{color:#9fb0c3;line-height:1.5}
+input{width:100%;box-sizing:border-box;background:#0d1522;border:1px solid #22314a;color:#e8eef7;border-radius:10px;padding:12px;margin:6px 0;font-size:15px}
+button{background:#00e39a;color:#04120c;border:0;border-radius:10px;padding:12px 18px;font-weight:700;font-size:15px;cursor:pointer}
+button.copy{background:#16233a;color:#e8eef7;padding:9px 14px;margin-top:8px}
+.card{background:#0d1522;border:1px solid #1c2a42;border-radius:14px;padding:16px;margin:14px 0}
+textarea{width:100%;box-sizing:border-box;background:#070b12;border:1px solid #22314a;color:#e8eef7;border-radius:10px;padding:12px;font-size:15px;line-height:1.5;min-height:118px}
+#status{color:#9fb0c3;margin:12px 0;min-height:22px}
+label{color:#9fb0c3;font-size:13px}
+</style></head><body><div class="wrap">
+<h1>TVibe Reply Tool</h1>
+<p>Paste a Solana mint. Get three reply drafts built from the real verdict. Copy one, post it under a hot token post, move on.</p>
+<label>Mint address</label>
+<input id="mint" placeholder="Paste mint address" autocomplete="off">
+<label>Symbol (optional, e.g. BONK)</label>
+<input id="symbol" placeholder="BONK" autocomplete="off">
+<button onclick="generate()">Generate replies</button>
+<div id="status"></div>
+<div id="out"></div>
+</div>
+<script>
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+function cleanReason(s){
+  s=String(s||"").trim().replace(/\\s+/g," ");
+  if(s.length>150){s=s.slice(0,147).trim()+"...";}
+  return s.replace(/\\.+$/,"");
+}
+function pickReason(d){
+  var lists=[d.blockers,d.cautions];
+  for(var i=0;i<lists.length;i++){
+    if(Array.isArray(lists[i])&&lists[i].length){
+      var v=lists[i][0];
+      return cleanReason(typeof v==="string"?v:(v&&v.text)||JSON.stringify(v));
+    }
+  }
+  return cleanReason(d.plain_english||"Unknowns remain, check the full verdict before trusting it");
+}
+async function generate(){
+  var mint=document.getElementById("mint").value.trim();
+  var status=document.getElementById("status");
+  var out=document.getElementById("out");
+  out.innerHTML="";
+  if(!mint){status.textContent="Paste a mint first.";return;}
+  status.textContent="Checking mint...";
+  try{
+    var res=await fetch("/omni?mint="+encodeURIComponent(mint));
+    var d=await res.json();
+    var verdict=String(d.display_label||d.verdict||(d.filter&&d.filter.live_verdict)||(d.decision&&d.decision.verdict)||"unknown").toUpperCase();
+    var risk=(d.risk_score!=null?d.risk_score:(d.decision?d.decision.risk_score:"?"));
+    var sym=document.getElementById("symbol").value.trim().replace(/^\\$/,"")||String(d.token||"TOKEN").replace(/^\\$/,"");
+    var reason=pickReason(d);
+    var link="https://signal-api-24q4.onrender.com/home?mint="+mint;
+    var variants=[
+      "Ran $"+sym+" through TVibe: "+verdict+", risk "+risk+"/100.\\nMain flag: "+reason+".\\nMeasured against 5,198 resolved 24h+ outcomes, not vibes.\\nCheck any Solana mint: "+link,
+      "$"+sym+" risk check: "+verdict+" ("+risk+"/100).\\nWatch: "+reason+".\\nRisk filter, not a buy signal: "+link,
+      "Before buying $"+sym+", run the mint.\\nTVibe says "+verdict+", risk "+risk+"/100. "+reason+".\\nFull verdict: "+link
+    ];
+    status.textContent="Verdict: "+verdict+" - risk "+risk+"/100. Pick one, copy, post.";
+    out.innerHTML=variants.map(function(v,i){
+      return '<div class="card"><textarea id="v'+i+'">'+esc(v)+'</textarea><br>'+
+        '<button class="copy" onclick="copyVariant('+i+',this)">Copy reply '+(i+1)+'</button></div>';
+    }).join("");
+  }catch(e){
+    status.textContent="Check failed. Try again in a few seconds.";
+  }
+}
+function copyVariant(i,btn){
+  var t=document.getElementById("v"+i);
+  t.select();
+  if(navigator.clipboard){navigator.clipboard.writeText(t.value);}
+  btn.textContent="Copied";
+  setTimeout(function(){btn.textContent="Copy reply "+(i+1);},1500);
+}
+document.getElementById("mint").addEventListener("keydown",function(e){if(e.key==="Enter"){generate();}});
+</script></body></html>"""
+
+_v119_orig_install = install
+
+
+def install(app, g=None):
+    result = _v119_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V119ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v119-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "reply-tool"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/reply-tool":
+                    resp = HTMLResponse(_V119_HTML)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V119ASGI):
+            app.inner = _V119ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V119ASGI)
+            mode = "middleware"
+        print("[v119] reply tool installed mode=" + mode)
+    except Exception as exc:
+        print("[v119] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
