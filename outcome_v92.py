@@ -4305,3 +4305,132 @@ def install(app, g=None):
     except Exception as exc:
         print("[v117] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V118 APPEND PATCH - Stale-while-revalidate demo tokens
+# Paste at the END of outcome_v92.py, AFTER the V117 patch.
+# Evidence (2026-12-27): Try BONK second click took 13.1s and
+# served last-good from 7768s ago. V112 only falls back to
+# cache AFTER upstream fails, so users wait the full timeout.
+# Fix for the 3 demo mints only (BONK, WIF, POPCAT):
+# - If last-good age <= 6h, serve it immediately, labeled
+#   cached with age, V116 label re-applied.
+# - Refresh in background via self-call with refresh=1,
+#   throttled to once per 10 min per mint.
+# - No last-good or too old: normal live path unchanged.
+# Real user mints are untouched: they always get live checks.
+# Routes: /v118-health
+# ============================================================
+import threading as _v118_threading
+from urllib.parse import parse_qs as _v118_parse_qs
+
+VERSION = "V118"
+_V118_DEMO = {
+    "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263": "BONK",
+    "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm": "WIF",
+    "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr": "POPCAT",
+}
+_V118_MAX_AGE_S = 6 * 3600
+_V118_REFRESH_EVERY_S = 600
+_V118_LAST_REFRESH = {}
+_V118_LOCK = _v118_threading.Lock()
+
+
+def _v118_maybe_refresh(mint):
+    now = time.time()
+    with _V118_LOCK:
+        if now - _V118_LAST_REFRESH.get(mint, 0) < _V118_REFRESH_EVERY_S:
+            return False
+        _V118_LAST_REFRESH[mint] = now
+
+    def _run():
+        try:
+            import urllib.request as _req
+            url = "https://signal-api-24q4.onrender.com/omni?mint=" + mint + "&refresh=1"
+            request = _req.Request(url, headers={"User-Agent": "TVibe-prewarm"})
+            with _req.urlopen(request, timeout=30) as resp:
+                resp.read()
+        except Exception:
+            pass
+
+    _v118_threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
+def _v118_serve_cached(mint):
+    saved = _v112_read_last_good(mint)
+    if not saved:
+        return None
+    age = time.time() - float(saved.get("stored_at") or 0)
+    if age < 0 or age > _V118_MAX_AGE_S:
+        return None
+    data = saved.get("data")
+    if not isinstance(data, dict):
+        return None
+    data = dict(data)
+    try:
+        data = _v116_apply(data)
+    except Exception:
+        pass
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    dq = dict(dq)
+    dq["cached"] = True
+    dq["cache_age_s"] = round(age, 1)
+    dq["stale_while_revalidate"] = True
+    data["data_quality"] = dq
+    unknowns = data.get("unknowns") if isinstance(data.get("unknowns"), list) else []
+    note = "Showing cached verdict from %ds ago; refreshing in background." % int(age)
+    if note not in unknowns:
+        data["unknowns"] = unknowns + [note]
+    return data
+
+
+_v118_orig_install = install
+
+
+def install(app, g=None):
+    result = _v118_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V118ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v118-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "demo-stale-while-revalidate"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/omni":
+                    qs = _v118_parse_qs((scope.get("query_string") or b"").decode(errors="ignore"))
+                    mint = (qs.get("mint") or [""])[0]
+                    refresh = (qs.get("refresh") or [""])[0] == "1"
+                    if mint in _V118_DEMO and not refresh:
+                        try:
+                            import asyncio as _asyncio
+                            data = await _asyncio.get_event_loop().run_in_executor(
+                                None, _v118_serve_cached, mint
+                            )
+                        except Exception:
+                            data = None
+                        if data is not None:
+                            _v118_maybe_refresh(mint)
+                            resp = JSONResponse(data)
+                            await resp(scope, receive, send)
+                            return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V118ASGI):
+            app.inner = _V118ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V118ASGI)
+            mode = "middleware"
+        print("[v118] demo stale-while-revalidate installed mode=" + mode)
+    except Exception as exc:
+        print("[v118] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
