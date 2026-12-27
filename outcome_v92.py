@@ -3912,3 +3912,229 @@ def install(app, g=None):
     except Exception as exc:
         print("[v115] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V116 APPEND PATCH - Ship caution split labels
+# Paste at the END of outcome_v92.py, AFTER the V115 patch.
+# Evidence (V115 caution-sim, 2026-12-27, post-era n=1756):
+#   OK            n=122   bad 24.6%
+#   CAUTION-LOW   n=92    bad 19.6%  (risk<=3 or liq>$100k,
+#                                     no strong hype)
+#   CAUTION-MID   n=1014  bad 54.2%
+#   AVOID-HYPE    n=387   bad 86.1%  (strong hype flags)
+#   AVOID         n=141   bad 71.6%
+# Broad hype split rejected: avoid_hype drops to 65.4% and
+# swallows 66% of all rows. Strong flags only.
+# Shipping rules (response layer, after V106 normalization):
+# - verdict caution + strong hype flag -> verdict avoid
+#   (enum preserved, original kept in original_verdict)
+# - verdict caution + (risk<=3 or liquidity>$100k) and no
+#   strong hype -> display_label caution-low, verdict stays
+#   caution (unknown is never green)
+# - /home renders display_label and the label evidence box
+# Ledger entries are written upstream and keep the original
+# verdict, so future sims stay comparable.
+# Routes: /v116-health
+# ============================================================
+VERSION = "V116"
+_V116_STRONG_HYPE = (
+    "high_activity", "late_entry_risk", "strong_momentum",
+    "high_turnover", "dip_absorbed",
+)
+_V116_PHRASES = {
+    "high activity": "high_activity",
+    "late entry": "late_entry_risk",
+    "strong momentum": "strong_momentum",
+    "high turnover": "high_turnover",
+    "dip absorbed": "dip_absorbed",
+}
+
+
+def _v116_num(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    return None
+
+
+def _v116_matched_hype(data):
+    flags = []
+    try:
+        flags = _v106_collect_flags(data)
+    except Exception:
+        raw = data.get("flags")
+        if isinstance(raw, list):
+            flags = [x for x in raw if isinstance(x, str)]
+    matched = sorted({f for f in flags if f in _V116_STRONG_HYPE})
+    if matched:
+        return matched
+    texts = []
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+    for key in ("cautions", "blockers"):
+        for src in (data, decision):
+            vals = src.get(key)
+            if isinstance(vals, list):
+                texts.extend(str(x).lower() for x in vals)
+    return sorted({flag for phrase, flag in _V116_PHRASES.items()
+                   if any(phrase in t for t in texts)})
+
+
+def _v116_apply(data):
+    verdict = str(data.get("verdict") or "").lower()
+    if not verdict:
+        decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+        verdict = str(decision.get("verdict") or "").lower()
+    if verdict != "caution":
+        if verdict:
+            data["display_label"] = verdict
+        return data
+
+    matched = _v116_matched_hype(data)
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+    filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+
+    if matched:
+        data["original_verdict"] = "caution"
+        data["verdict"] = "avoid"
+        data["display_label"] = "avoid"
+        if decision:
+            decision["original_verdict"] = decision.get("verdict")
+            decision["verdict"] = "avoid"
+        if filt:
+            filt["original_live_verdict"] = filt.get("live_verdict")
+            filt["live_verdict"] = "avoid"
+            filt["pass"] = False
+        if "action" in data:
+            data["action"] = "skip"
+        data["label_applied"] = {
+            "rule": "hype_avoid_v116",
+            "matched_flags": matched,
+            "from": "caution",
+            "to": "avoid",
+            "evidence": "Since Dec 5, CAUTION tokens carrying strong hype flags ended bad 86.1% of the time (n=387), worse than AVOID at 71.6%.",
+        }
+        for key in ("plain_english", "summary"):
+            text = str(data.get(key) or "")
+            if ": CAUTION" in text:
+                data[key] = text.replace(": CAUTION", ": AVOID (hype)", 1)
+        return data
+
+    risk = _v116_num(data.get("risk_score"))
+    if risk is None:
+        risk = _v116_num(decision.get("risk_score"))
+    liq = _v116_num(data.get("liquidity_usd")) or 0
+    if (risk is not None and risk <= 3) or liq > 100000:
+        data["display_label"] = "caution-low"
+        data["risk_tier"] = "low"
+        data["label_applied"] = {
+            "rule": "caution_low_v116",
+            "from": "caution",
+            "to": "caution-low",
+            "evidence": "Since Dec 5, CAUTION tokens with risk score 3 or under, or liquidity over $100k, and no strong hype flags ended bad 19.6% of the time (n=92). Still caution: unknowns remain.",
+        }
+        for key in ("plain_english", "summary"):
+            text = str(data.get(key) or "")
+            if ": CAUTION" in text:
+                data[key] = text.replace(": CAUTION", ": CAUTION-LOW", 1)
+        return data
+
+    data["display_label"] = "caution"
+    return data
+
+
+def _v116_patch_home(text):
+    text = text.replace(
+        ".ok{color:#00e5a0}.caution{color:#ffd166}.avoid{color:#ff4d8d}",
+        ".ok{color:#00e5a0}.caution{color:#ffd166}.avoid{color:#ff4d8d}.caution-low{color:#a7f3c9}",
+        1,
+    )
+    text = text.replace(
+        "var verdict=String(d.verdict||",
+        "var verdict=String(d.display_label||d.verdict||",
+        1,
+    )
+    text = text.replace(
+        "var dq=d.data_quality||{};",
+        'if(d.label_applied){html+=\'<div class="guard"><b>\'+esc(d.label_applied.rule)+\':</b> \'+esc(d.label_applied.evidence||"")+"</div>";}'
+        "var dq=d.data_quality||{};",
+        1,
+    )
+    return text
+
+
+_v116_orig_install = install
+
+
+def install(app, g=None):
+    result = _v116_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import json as _v116_json
+
+        class _V116ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v116-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "caution-split-labels"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or scope.get("method") != "GET" or path not in ("/omni", "/home"):
+                    await self.inner(scope, receive, send)
+                    return
+
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+
+                new_body = body
+                try:
+                    if path == "/omni":
+                        data = _v116_json.loads(body.decode(errors="ignore"))
+                        if isinstance(data, dict):
+                            data = _v116_apply(data)
+                            new_body = _v116_json.dumps(data).encode()
+                    else:
+                        text = body.decode("utf-8", errors="ignore")
+                        new_body = _v116_patch_home(text).encode("utf-8")
+                except Exception:
+                    new_body = body
+
+                headers = [
+                    (k, v) for k, v in (start.get("headers", []) if start else [])
+                    if k.lower() not in (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status, "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V116ASGI):
+            app.inner = _V116ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V116ASGI)
+            mode = "middleware"
+        print("[v116] caution split labels installed mode=" + mode)
+    except Exception as exc:
+        print("[v116] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
