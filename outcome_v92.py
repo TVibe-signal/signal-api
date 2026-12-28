@@ -4759,3 +4759,106 @@ def install(app, g=None):
     except Exception as exc:
         print("[v120] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V121 APPEND PATCH - Trust fixes from QA audit
+# Paste at the END of outcome_v92.py, AFTER the V120 patch.
+# Fixes found by Product QA in the AI company first run:
+# 1. Cached demo verdict must not keep filter.pass=true or a
+#    valid_for_s window. Stale data never passes an agent gate.
+# 2. If the V116 label split fails on cached data, fall back
+#    to the live path instead of serving an un-split label.
+# 3. Reply tool: remove hardcoded stale proof count (was
+#    5,198, proof already moved to 5,289 and keeps moving).
+# 4. Reply tool: never generate copy-ready replies from a
+#    failed or UNKNOWN check.
+# Routes: /v121-health. /reply-tool now serves corrected HTML.
+# ============================================================
+import json as _v121_json
+
+VERSION = "V121"
+
+
+def _v118_serve_cached(mint):
+    try:
+        saved = _v112_load_last_good(mint)
+    except Exception as exc:
+        print("[v121] load_last_good failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+        return None
+    if not saved:
+        return None
+    age = time.time() - float(saved.get("stored_at") or 0)
+    if age < 0 or age > _V118_MAX_AGE_S:
+        return None
+    data = saved.get("data")
+    if not isinstance(data, dict):
+        return None
+    data = _v121_json.loads(_v121_json.dumps(data))
+    try:
+        data = _v116_apply(data)
+    except Exception as exc:
+        print("[v121] v116 apply failed, live fallback: " + type(exc).__name__ + ": " + str(exc)[:160])
+        return None
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    dq = dict(dq)
+    dq["cached"] = True
+    dq["cache_age_s"] = round(age, 1)
+    dq["stale_while_revalidate"] = True
+    data["data_quality"] = dq
+    filt = dict(data.get("filter") or {})
+    filt["pass"] = False
+    filt["valid_for_s"] = 0
+    filt["stale"] = True
+    data["filter"] = filt
+    unknowns = data.get("unknowns") if isinstance(data.get("unknowns"), list) else []
+    note = "Showing cached verdict from %ds ago; refreshing in background." % int(age)
+    if note not in unknowns:
+        data["unknowns"] = unknowns + [note]
+    return data
+
+
+_V121_REPLY_HTML = _V119_HTML.replace(
+    "Measured against 5,198 resolved 24h+ outcomes, not vibes.",
+    "Measured against resolved outcomes, not vibes.",
+).replace(
+    'var risk=(d.risk_score!=null?d.risk_score:(d.decision?d.decision.risk_score:"?"));',
+    'var risk=(d.risk_score!=null?d.risk_score:(d.decision?d.decision.risk_score:"?"));\n'
+    '    if(!res.ok||verdict==="UNKNOWN"||risk==="?"){status.textContent="Check failed, no reply generated. Try again.";return;}',
+)
+
+_v121_orig_install = install
+
+
+def install(app, g=None):
+    result = _v121_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V121ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v121-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "trust-fixes"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/reply-tool":
+                    resp = HTMLResponse(_V121_REPLY_HTML)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V121ASGI):
+            app.inner = _V121ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V121ASGI)
+            mode = "middleware"
+        print("[v121] trust fixes installed mode=" + mode)
+    except Exception as exc:
+        print("[v121] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
