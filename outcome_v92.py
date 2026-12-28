@@ -4566,3 +4566,196 @@ def install(app, g=None):
     except Exception as exc:
         print("[v119] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V120 APPEND PATCH - CEO control room
+# Paste at the END of outcome_v92.py, AFTER the V119 patch.
+# One page to run the whole system: /ceo
+# Reads existing endpoints only, no scoring changes:
+#   /tvibe-events  /reliability  /automation/status  /proof-clean
+# Shows traffic, conversion, reliability, automation age,
+# proof line, alerts, quick links and a daily CEO checklist
+# (checkbox state kept in browser localStorage per day).
+# Routes: /ceo, /v120-health
+# ============================================================
+
+VERSION = "V120"
+_V120_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TVibe CEO Control Room</title>
+<style>
+body{background:#070b12;color:#e8eef7;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:20px}
+.wrap{max-width:980px;margin:0 auto}
+h1{font-size:26px;margin:0 0 4px}
+.sub{color:#9fb0c3;margin:0 0 16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.card{background:#0d1522;border:1px solid #1c2a42;border-radius:14px;padding:16px}
+.card h2{font-size:16px;margin:0 0 10px}
+.big{font-size:34px;font-weight:800;line-height:1.1}
+.row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid #16233a;color:#c7d3e4}
+.row b{color:#e8eef7}
+.muted{color:#9fb0c3;font-size:13px;line-height:1.5}
+.ok{color:#00e39a}.warn{color:#ffb020}.bad{color:#ff5c5c}
+a{color:#00e39a;text-decoration:none}
+.links a{display:inline-block;background:#16233a;border-radius:999px;padding:8px 13px;margin:0 6px 8px 0;color:#e8eef7}
+button{background:#00e39a;color:#04120c;border:0;border-radius:10px;padding:10px 16px;font-weight:700;cursor:pointer}
+label.chk{display:block;padding:8px 0;color:#c7d3e4}
+details{margin-top:10px}summary{cursor:pointer;color:#9fb0c3}
+pre{white-space:pre-wrap;word-break:break-word;background:#070b12;border:1px solid #22314a;border-radius:10px;padding:10px;font-size:12px;color:#9fb0c3;max-height:260px;overflow:auto}
+.alert{padding:9px 12px;border-radius:10px;background:#16233a;margin:8px 0;color:#c7d3e4}
+</style></head><body><div class="wrap">
+<h1>TVibe CEO Control Room</h1>
+<p class="sub">One CEO. One system. The risk layer for Solana.</p>
+<button onclick="loadAll()">Refresh</button>
+<span class="muted" id="updated"></span>
+<div id="alerts" style="margin:14px 0"></div>
+<div class="grid">
+  <div class="card"><h2>Traffic today</h2><div id="events">Loading...</div></div>
+  <div class="card"><h2>Reliability</h2><div id="reliability">Loading...</div></div>
+  <div class="card"><h2>Automation</h2><div id="automation">Loading...</div></div>
+  <div class="card"><h2>Proof</h2><div id="proof">Loading...</div></div>
+  <div class="card"><h2>CEO checklist today</h2><div id="checklist"></div>
+    <p class="muted">Distribution first. Build only what moves users, trust, or revenue.</p></div>
+  <div class="card"><h2>Quick links</h2><div class="links">
+    <a href="/home">Home</a><a href="/reply-tool">Reply Tool</a><a href="/pro">Pro</a>
+    <a href="/tvibe-events">Events JSON</a><a href="/reliability">Reliability JSON</a>
+    <a href="/automation/status">Automation JSON</a><a href="/proof-clean">Proof JSON</a>
+    <a href="/data-loop">Data Loop</a><a href="/caution-split">Caution Split</a>
+  </div><p class="muted">Goal: 10 real users or 1 DM SETUP. Then unlock the next build.</p></div>
+</div>
+</div>
+<script>
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+function row(k,v){return '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>';}
+function pct(a,b){if(!b){return "-";}return Math.round(1000*a/b)/10+"%";}
+function ageText(s){if(s==null){return "-";}if(s<3600){return Math.round(s/60)+"m";}if(s<86400){return Math.round(s/360)/10+"h";}return Math.round(s/8640)/10+"d";}
+var ALERTS=[];
+function addAlert(cls,msg){ALERTS.push('<div class="alert"><b class="'+cls+'">'+esc(msg)+'</b></div>');}
+function renderAlerts(){document.getElementById("alerts").innerHTML=ALERTS.join("");}
+async function getJSON(url){var r=await fetch(url);return await r.json();}
+async function loadEvents(){
+  var el=document.getElementById("events");
+  try{
+    var d=await getJSON("/tvibe-events");var t=d.today||{};var tot=d.total||{};
+    el.innerHTML='<div class="big">'+(t.landing_view||0)+'</div><div class="muted">landing views today</div>'+
+      row("Check runs",t.check_run||0)+row("Example clicks",t.example_click||0)+
+      row("Copy summary",t.copy_summary||0)+row("Pro views",t.pro_view||0)+row("Share X",t.share_x||0)+
+      row("Landing to check",pct(t.check_run||0,t.landing_view||0))+
+      row("Check to copy",pct(t.copy_summary||0,t.check_run||0))+
+      row("Total landing",tot.landing_view||0)+row("Total checks",tot.check_run||0);
+    if((t.copy_summary||0)>0){addAlert("ok","Copy summary fired today. Someone took a verdict with them.");}
+    if((t.landing_view||0)===0){addAlert("warn","No landing views yet today. Distribution is the bottleneck.");}
+  }catch(e){el.innerHTML='<span class="bad">Events failed to load.</span>';}
+}
+async function loadReliability(){
+  var el=document.getElementById("reliability");
+  try{
+    var d=await getJSON("/reliability");var lat=d.latency_ms||{};
+    el.innerHTML='<div class="big">'+(d.ok_rate==null?"-":Math.round(d.ok_rate*1000)/10+"%")+'</div><div class="muted">ok rate since boot</div>'+
+      row("Checks since boot",d.total||0)+row("Partial",d.partial||0)+row("Empty",d.empty||0)+
+      row("Errors",d.error||0)+row("Rate limited",d.rate_limited||0)+row("Guard fired",d.guard_fired||0)+
+      row("Latency p50",lat.p50==null?"-":lat.p50+"ms")+row("Latency p95",lat.p95==null?"-":lat.p95+"ms");
+    if((d.rate_limited||0)>0){addAlert("warn","Rate limited "+d.rate_limited+" time(s) since boot. Cache is covering demo tokens.");}
+    if((d.error||0)>0){addAlert("bad","Check errors since boot: "+d.error+". Look at recent reliability JSON.");}
+  }catch(e){el.innerHTML='<span class="bad">Reliability failed to load.</span>';}
+}
+async function loadAutomation(){
+  var el=document.getElementById("automation");
+  try{
+    var d=await getJSON("/automation/status");
+    el.innerHTML='<div class="big '+(d.calibration_ready?"ok":"warn")+'">'+(d.calibration_ready?"READY":"WARMING")+'</div><div class="muted">auto-calibration</div>'+
+      row("Last refresh age",ageText(d.age_s))+row("Runs",d.runs||0)+
+      row("Refreshing",d.refreshing?"yes":"no")+row("Last error",d.last_error||"none");
+    if(d.age_s!=null&&d.age_s>129600){addAlert("bad","Automation stale over 36h. Check the daily cron job.");}
+    if(d.last_error){addAlert("warn","Automation last error: "+d.last_error);}
+  }catch(e){el.innerHTML='<span class="bad">Automation failed to load.</span>';}
+}
+function findProof(obj,depth){
+  if(!obj||depth>4){return "";}
+  if(typeof obj==="string"){return obj.indexOf("resolved")>=0?obj:"";}
+  if(typeof obj==="object"){
+    for(var k in obj){
+      if(/proof|line|suggest/i.test(k)&&typeof obj[k]==="string"&&obj[k].length>20){return obj[k];}
+    }
+    for(var k2 in obj){var v=findProof(obj[k2],depth+1);if(v){return v;}}
+  }
+  return "";
+}
+async function loadProof(){
+  var el=document.getElementById("proof");
+  try{
+    var d=await getJSON("/proof-clean");
+    var line=findProof(d,0);
+    el.innerHTML=(line?'<p style="line-height:1.6">'+esc(line)+'</p>':'<p class="muted">Proof loaded. Open raw JSON for the clean numbers.</p>')+
+      '<details><summary>Raw proof JSON</summary><pre>'+esc(JSON.stringify(d,null,2))+'</pre></details>';
+  }catch(e){el.innerHTML='<span class="bad">Proof failed to load.</span>';}
+}
+function renderChecklist(){
+  var items=[
+    ["post","Post 1 verdict on X"],
+    ["reply5","Reply under 5 hot Solana token posts"],
+    ["events","Check /tvibe-events against self-test baseline"],
+    ["dm","Follow up every DM SETUP"],
+    ["log","Log what worked: post links and clicks"]
+  ];
+  var key="tvibe-ceo-"+new Date().toISOString().slice(0,10);
+  var saved={};try{saved=JSON.parse(localStorage.getItem(key)||"{}");}catch(e){}
+  document.getElementById("checklist").innerHTML=items.map(function(it){
+    return '<label class="chk"><input type="checkbox" data-k="'+it[0]+'" '+(saved[it[0]]?"checked":"")+'> '+esc(it[1])+'</label>';
+  }).join("");
+  document.querySelectorAll("#checklist input").forEach(function(box){
+    box.addEventListener("change",function(){
+      saved[box.getAttribute("data-k")]=box.checked;
+      try{localStorage.setItem(key,JSON.stringify(saved));}catch(e){}
+    });
+  });
+}
+async function loadAll(){
+  ALERTS=[];renderAlerts();
+  document.getElementById("updated").textContent=" loading...";
+  await Promise.all([loadEvents(),loadReliability(),loadAutomation()]);
+  renderAlerts();
+  document.getElementById("updated").textContent=" updated "+new Date().toLocaleTimeString();
+  loadProof();
+}
+renderChecklist();
+loadAll();
+</script></body></html>"""
+
+_v120_orig_install = install
+
+
+def install(app, g=None):
+    result = _v120_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V120ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v120-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "ceo-control-room"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/ceo":
+                    resp = HTMLResponse(_V120_HTML)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V120ASGI):
+            app.inner = _V120ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V120ASGI)
+            mode = "middleware"
+        print("[v120] ceo control room installed mode=" + mode)
+    except Exception as exc:
+        print("[v120] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
