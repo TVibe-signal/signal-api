@@ -7741,3 +7741,291 @@ def install(app, g=None):
     except Exception as exc:
         print("[v135] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V136 APPEND PATCH - Caution-high v2 + avoid-severe
+# Paste at END of outcome_v92.py, AFTER V135.
+#
+# Evidence (V135 caution-combo, live 2026-12-29, caution-mid
+# n=1071, bad 54.0%):
+#   price>=1e-5 AND active (no dead_pool/no_recent_trades):
+#     70.3% bad (n=327) vs 46.8% (n=744), separation 23.6 pts,
+#     info_gain 0.0351, walk-forward 62.9/38.3 and 76.7/55.8.
+#     Beats shipped liquidity>=5000 cut (gain 0.0152).
+#   risk>30 AND liquidity>=5000:
+#     83.8% bad (n=80) vs 51.6%, separation 32.2 pts,
+#     walk-forward 86.1% and 81.8%. Avoid territory
+#     (avoid 71.6%, avoid-hype 85.6%).
+# Ships:
+# 1) caution + risk>30 + liquidity>=$5k -> verdict avoid
+#    (rule avoid_severe_v136).
+# 2) caution-high redefined: price>=$0.00001 AND active.
+#    V135 liquidity-only caution-high reverts to caution when
+#    price is known and below threshold; kept as fallback
+#    when price is unknown.
+# 3) Feature-log aliases extended to real payload names
+#    (priceUsd, volume_24h_usd, market_cap_usd, fdv_usd...).
+#    First 6 snapshots had price/volume/holders coverage 0.
+# Routes: /v136-health
+# ============================================================
+VERSION = "V136"
+
+try:
+    _V133_FEATURE_ALIASES["price_usd"] = (
+        "price_usd", "priceUsd", "price", "token_price_usd")
+    _V133_FEATURE_ALIASES["volume_24h"] = (
+        "volume_24h", "volume_24h_usd", "volume24h", "vol_24h",
+        "volume_usd_24h")
+    _V133_FEATURE_ALIASES["market_cap"] = (
+        "market_cap", "market_cap_usd", "marketCap", "mcap")
+    _V133_FEATURE_ALIASES["fdv"] = (
+        "fdv", "fdv_usd", "fully_diluted_valuation")
+    _V133_FEATURE_ALIASES["holders"] = (
+        "holders", "holder_count", "holders_count", "total_holders",
+        "holderCount")
+    _V133_FEATURE_ALIASES["top10_pct"] = (
+        "top10_pct", "top10_holders_pct", "top_10_pct",
+        "top_holders_pct", "concentration_pct")
+    _V133_FEATURE_ALIASES["mint_authority"] = (
+        "mint_authority", "mintAuthority", "mint_authority_revoked")
+    _V133_FEATURE_ALIASES["freeze_authority"] = (
+        "freeze_authority", "freezeAuthority", "freeze_authority_revoked")
+    _V133_FEATURE_ALIASES["lp_locked"] = (
+        "lp_locked", "liquidity_locked", "lp_locked_pct")
+except Exception:
+    pass
+
+try:
+    _V134_METHODOLOGY["canonical_verdicts"]["caution-high"] = (
+        "Caution, price >= $0.00001 and pool still active "
+        "(no dead_pool / no_recent_trades flags). Measured 70.3% bad "
+        "(n=327) vs 46.8% for the rest of caution-mid. Still caution, "
+        "not avoid."
+    )
+    _V134_METHODOLOGY["measured_evidence"]["segments_bad_rate"]["caution-high"] = {
+        "n": 327, "bad_rate": 0.7034,
+        "note": "subset of caution-mid, price>=1e-5 and active",
+    }
+    _V134_METHODOLOGY["public_rules"] = [
+        r for r in _V134_METHODOLOGY["public_rules"]
+        if r.get("rule") != "caution_high_v135"
+    ]
+    _V134_METHODOLOGY["public_rules"].append({
+        "rule": "caution_high_v136",
+        "when": "verdict caution + price>=$0.00001 + active pool",
+        "then": "display caution-high, verdict stays caution",
+        "evidence": "70.3% bad (n=327) vs 46.8% (n=744); walk-forward "
+                    "62.9/38.3 and 76.7/55.8.",
+    })
+    _V134_METHODOLOGY["public_rules"].append({
+        "rule": "avoid_severe_v136",
+        "when": "verdict caution + risk>30 + liquidity>=$5k",
+        "then": "avoid",
+        "evidence": "83.8% bad (n=80); walk-forward 86.1% and 81.8%, "
+                    "in avoid-hype territory (85.6%).",
+    })
+except Exception:
+    pass
+
+
+def _v136_num(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except Exception:
+            return None
+    return None
+
+
+def _v136_find_price(obj, depth=0):
+    if depth > 5:
+        return None
+    if isinstance(obj, dict):
+        for key in ("price_usd", "priceUsd", "token_price_usd", "price"):
+            value = _v136_num(obj.get(key))
+            if value is not None and value > 0:
+                return value
+        for value in obj.values():
+            if isinstance(value, (dict, list)):
+                found = _v136_find_price(value, depth + 1)
+                if found is not None:
+                    return found
+    elif isinstance(obj, list):
+        for item in obj[:20]:
+            found = _v136_find_price(item, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _v136_apply(data):
+    if not isinstance(data, dict):
+        return data
+    price = _v136_find_price(data)
+    if price is not None and data.get("price_usd") is None:
+        data["price_usd"] = price
+    if str(data.get("verdict") or "").lower() != "caution":
+        return data
+    label = str(data.get("display_label") or "").lower()
+    if label not in ("caution", "caution-high"):
+        return data
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+    filt = data.get("filter") if isinstance(data.get("filter"), dict) else {}
+    risk = _v136_num(data.get("risk_score"))
+    if risk is None:
+        risk = _v136_num(decision.get("risk_score"))
+    liq = _v136_num(data.get("liquidity_usd")) or 0
+    flags = data.get("flags") if isinstance(data.get("flags"), list) else []
+    active = not any(f in flags for f in ("dead_pool", "no_recent_trades"))
+
+    if risk is not None and risk > 30 and liq >= 5000:
+        data["original_verdict"] = "caution"
+        data["verdict"] = "avoid"
+        data["display_label"] = "avoid"
+        data["canonical_verdict"] = "avoid"
+        data["risk_tier"] = "severe"
+        if decision:
+            decision["original_verdict"] = decision.get("verdict")
+            decision["verdict"] = "avoid"
+        if filt:
+            filt["original_live_verdict"] = filt.get("live_verdict")
+            filt["live_verdict"] = "avoid"
+            filt["pass"] = False
+        if "action" in data:
+            data["action"] = "skip"
+        aliases = data.get("verdict_aliases")
+        if isinstance(aliases, dict):
+            aliases["canonical"] = "avoid"
+            aliases["display_label"] = "avoid"
+            aliases["legacy_pro"] = "SELL"
+        data["label_applied"] = {
+            "rule": "avoid_severe_v136",
+            "from": "caution",
+            "to": "avoid",
+            "evidence": "Since Dec 5, CAUTION tokens with risk over 30 and "
+                        "$5k+ liquidity ended bad 83.8% of the time (n=80), "
+                        "in avoid-hype territory. This is an avoid.",
+        }
+        for key in ("plain_english", "summary"):
+            text = str(data.get(key) or "")
+            if ": CAUTION" in text:
+                data[key] = text.replace(": CAUTION", ": AVOID (severe)", 1)
+        return data
+
+    if price is not None and price >= 0.00001 and active:
+        data["display_label"] = "caution-high"
+        data["canonical_verdict"] = "caution-high"
+        data["risk_tier"] = "high"
+        aliases = data.get("verdict_aliases")
+        if isinstance(aliases, dict):
+            aliases["canonical"] = "caution-high"
+            aliases["display_label"] = "caution-high"
+        data["label_applied"] = {
+            "rule": "caution_high_v136",
+            "from": "caution",
+            "to": "caution-high",
+            "evidence": "Since Dec 5, CAUTION tokens priced at $0.00001+ "
+                        "with an active pool ended bad 70.3% of the time "
+                        "(n=327) vs 46.8% for the rest of caution. "
+                        "Still caution, not avoid.",
+        }
+        for key in ("plain_english", "summary"):
+            text = str(data.get(key) or "")
+            if ": CAUTION" in text and "CAUTION-" not in text:
+                data[key] = text.replace(": CAUTION", ": CAUTION-HIGH", 1)
+        return data
+
+    if label == "caution-high" and price is not None:
+        data["display_label"] = "caution"
+        data["canonical_verdict"] = "caution"
+        data.pop("risk_tier", None)
+        aliases = data.get("verdict_aliases")
+        if isinstance(aliases, dict):
+            aliases["canonical"] = "caution"
+            aliases["display_label"] = "caution"
+        data["label_applied"] = {
+            "rule": "caution_high_v136",
+            "from": "caution-high",
+            "to": "caution",
+            "evidence": "Liquidity-only caution-high was replaced by the "
+                        "stronger price-and-active cut (70.3% vs 46.8%). "
+                        "This token does not meet it.",
+        }
+    return data
+
+
+_v136_orig_install = install
+
+
+def install(app, g=None):
+    result = _v136_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import json as _v136_json
+
+        class _V136ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v136-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION,
+                                         "feature": "caution-high-v2+avoid-severe"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    data = _v136_json.loads(body.decode(errors="ignore"))
+                    if isinstance(data, dict):
+                        new_body = _v136_json.dumps(_v136_apply(data)).encode()
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in (start.get("headers", []) if start else [])
+                    if k.lower() not in (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V136ASGI):
+            app.inner = _V136ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V136ASGI)
+            mode = "middleware"
+        print("[v136] caution-high v2 installed mode=" + mode)
+    except Exception as exc:
+        print("[v136] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
