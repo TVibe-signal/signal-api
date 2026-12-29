@@ -6093,3 +6093,133 @@ def install(app, g=None):
     except Exception as exc:
         print("[v125] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V126 APPEND PATCH - Scout 429 fallback + X test post
+# Paste at the END of outcome_v92.py, AFTER the V125 patch.
+# Fixes:
+# 1. Scout died on DexScreener token-boosts HTTP 429.
+#    Now falls back to token-profiles, then token-boosts/top.
+# 2. Office gets a "Seed test post" button that queues one
+#    no-link post_draft. Approving it tests X auto-post.
+# Routes: /office (updated HTML), /office/seed-test, /v126-health
+# ============================================================
+import time as _v126_time
+
+VERSION = "V126"
+
+_v126_orig_http_json = _v123_http_json
+
+_V126_SCOUT_FALLBACKS = [
+    "https://api.dexscreener.com/token-profiles/latest/v1",
+    "https://api.dexscreener.com/token-boosts/top/v1",
+]
+
+
+def _v123_http_json(url, timeout=15, data=None, headers=None):
+    try:
+        return _v126_orig_http_json(url, timeout=timeout, data=data, headers=headers)
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if "token-boosts/latest" not in str(url) or code not in (429, 500, 502, 503):
+            raise
+        last_exc = exc
+        for fallback in _V126_SCOUT_FALLBACKS:
+            _v126_time.sleep(2)
+            try:
+                result = _v126_orig_http_json(fallback, timeout=timeout)
+                _v123_log("Scout fallback source OK: " + fallback.rsplit("/", 2)[-2])
+                return result
+            except Exception as fallback_exc:
+                last_exc = fallback_exc
+                continue
+        raise last_exc
+
+
+def _v126_seed_test_post():
+    _v123_load_state()
+    today = _v126_time.strftime("%Y%m%d%H", _v126_time.gmtime(_v126_time.time() + 7 * 3600))
+    post_id = "post:test:" + today
+    if any(q.get("id") == post_id for q in _V123_STATE.get("queue", [])):
+        return {"ok": True, "seeded": False, "reason": "already_queued_this_hour", "id": post_id}
+    resolved = (_V123_STATE.get("metrics") or {}).get("resolved")
+    resolved_text = format(int(resolved), ",") if resolved else "Thousands of"
+    draft = (
+        "TVibe office is live.\n\n"
+        + resolved_text + " Solana token checks resolved so far. "
+        "Every verdict gets scored against what happened next.\n\n"
+        "Risk filter, not a buy signal."
+    )
+    added = _v123_add_queue({
+        "id": post_id,
+        "type": "post_draft",
+        "title": "X auto-post test",
+        "draft": draft,
+        "instruction": "Approve to test X auto-post. No link in this test on purpose.",
+    })
+    _v123_save_state()
+    return {"ok": True, "seeded": bool(added), "id": post_id}
+
+
+_V126_OFFICE_HTML = _V125_OFFICE_HTML.replace(
+    "function runNow(){",
+    "function seedTest(){fetch(\"/office/seed-test?key=\"+encodeURIComponent(key()))"
+    ".then(function(r){return r.json();}).then(function(d){"
+    "if(!d.ok){alert(\"Seed failed: \"+(d.error||\"unknown\"));localStorage.removeItem(\"tvibe_ceo_key\");}"
+    "load();});}\n"
+    "function runNow(){",
+    1,
+).replace(
+    '"<button onclick=\'runNow()\'>Run workers now</button>"+',
+    '"<button onclick=\'runNow()\'>Run workers now</button>"+"<button onclick=\'seedTest()\'>Seed test post</button>"+',
+    1,
+)
+
+_v126_orig_install = install
+
+
+def install(app, g=None):
+    result = _v126_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V126ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" and path == "/v126-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION,
+                                         "feature": "scout-fallback+x-test-post"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office":
+                    resp = HTMLResponse(_V126_OFFICE_HTML)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office/seed-test":
+                    if not _v111_key_ok(scope):
+                        resp = JSONResponse({"ok": False, "error": "bad_key"}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+                    import asyncio as _asyncio
+                    result_seed = await _asyncio.to_thread(_v126_seed_test_post)
+                    resp = JSONResponse(result_seed)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V126ASGI):
+            app.inner = _V126ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V126ASGI)
+            mode = "middleware"
+        print("[v126] scout fallback + seed test installed mode=" + mode)
+    except Exception as exc:
+        print("[v126] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
