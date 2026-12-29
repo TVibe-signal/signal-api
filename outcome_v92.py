@@ -8238,3 +8238,141 @@ def install(app, g=None):
     except Exception as exc:
         print("[v137] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V138 APPEND PATCH - Feature-log semantics clean
+# Paste at END of outcome_v92.py, AFTER V137.
+# No verdict change. Data-quality only.
+#
+# Found live 2026-12-29 (V137 CLANK snapshot):
+# - features.mint_authority=true actually captured
+#   mint_authority_revoked (V136 alias merged opposite
+#   meanings: authority address vs revoked boolean).
+#   Same for freeze. Training on that name inverts risk.
+# - lp_locked captured a pct (99.42) under a boolean-sounding
+#   name; lp_burned_pct alias included burned_pct, which is
+#   token supply burned, not LP burned.
+# - rugcheck_score alias included score_normalised (0-100),
+#   a different scale from raw rugcheck_score.
+# - buys_24h/sells_24h aliases included generic buys/sells,
+#   which can capture 1h txns from nested payloads.
+# - holders alias missed RugCheck totalHolders.
+# Fix: rename to mint_authority_revoked /
+# freeze_authority_revoked / lp_locked_pct, tighten aliases,
+# add totalHolders + lpBurnedPct + lpLockedPct.
+# /feature-log/status now dedupes per mint (keeps richest
+# snapshot) so inner poor + outer rich double-logging no
+# longer dilutes coverage reading. Raw stored count kept.
+# Routes: /v138-health
+# ============================================================
+VERSION = "V138"
+
+try:
+    _V133_FEATURE_ALIASES.pop("mint_authority", None)
+    _V133_FEATURE_ALIASES.pop("freeze_authority", None)
+    _V133_FEATURE_ALIASES.pop("lp_locked", None)
+    _V133_FEATURE_ALIASES["mint_authority_revoked"] = (
+        "mint_authority_revoked",)
+    _V133_FEATURE_ALIASES["freeze_authority_revoked"] = (
+        "freeze_authority_revoked",)
+    _V133_FEATURE_ALIASES["lp_locked_pct"] = (
+        "lp_locked_pct", "lpLockedPct", "pct_locked")
+    _V133_FEATURE_ALIASES["holders"] = (
+        "totalHolders", "holder_count", "holders_count",
+        "total_holders", "holderCount")
+    _V133_FEATURE_ALIASES["lp_burned_pct"] = (
+        "lp_burned_pct", "lp_burned", "lpBurnedPct")
+    _V133_FEATURE_ALIASES["rugcheck_score"] = (
+        "rugcheck_score", "rug_score")
+    _V133_FEATURE_ALIASES["buys_24h"] = ("buys_24h", "buy_count_24h")
+    _V133_FEATURE_ALIASES["sells_24h"] = ("sells_24h", "sell_count_24h")
+    _V133_FEATURE_ALIASES["top10_pct"] = (
+        "top10_pct", "top10_holders_pct", "top_10_pct",
+        "top_holders_pct")
+    _V133_FEATURE_ALIASES["market_cap"] = (
+        "market_cap", "market_cap_usd", "marketCap")
+except Exception:
+    pass
+
+
+def _v138_feature_status():
+    raw = _v123_upstash_cmd(["LRANGE", _V133_FEATURE_KEY, 0, 499]) or []
+    snaps = []
+    for item in raw:
+        try:
+            snaps.append(json.loads(item) if isinstance(item, str) else item)
+        except Exception:
+            continue
+    snaps = [s for s in snaps if isinstance(s, dict)]
+    best_by_mint = {}
+    for snap in snaps:
+        mint = snap.get("mint")
+        if not mint:
+            continue
+        rank = (snap.get("feature_coverage") or 0, snap.get("ts") or 0)
+        current = best_by_mint.get(mint)
+        if current is None or rank > current[0]:
+            best_by_mint[mint] = (rank, snap)
+    deduped = [entry[1] for entry in best_by_mint.values()]
+    coverage = {}
+    for field in _V133_FEATURE_ALIASES:
+        hit = sum(
+            1 for s in deduped
+            if (s.get("features") or {}).get(field) is not None)
+        coverage[field] = round(hit / len(deduped), 3) if deduped else None
+    total = _v123_upstash_cmd(["LLEN", _V133_FEATURE_KEY])
+    return {
+        "version": VERSION,
+        "stored_snapshots": total,
+        "sampled_raw": len(snaps),
+        "deduped_mints": len(deduped),
+        "field_coverage_in_deduped": coverage,
+        "latest": snaps[0] if snaps else None,
+        "reading": "Coverage is per mint on the richest snapshot. "
+                   "Old snapshots use pre-V138 field names and do not "
+                   "count toward renamed fields.",
+    }
+
+
+try:
+    _v133_feature_status = _v138_feature_status
+except Exception:
+    pass
+
+_v138_orig_install = install
+
+
+def install(app, g=None):
+    result = _v138_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V138ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" \
+                        and scope.get("method") == "GET" \
+                        and path == "/v138-health":
+                    resp = JSONResponse(
+                        {"ok": True, "version": VERSION,
+                         "feature": "feature-log-semantics"})
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V138ASGI):
+            app.inner = _V138ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V138ASGI)
+            mode = "middleware"
+        print("[v138] semantics clean installed mode=" + mode)
+    except Exception as exc:
+        print("[v138] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
