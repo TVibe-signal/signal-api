@@ -4862,3 +4862,835 @@ def install(app, g=None):
     except Exception as exc:
         print("[v121] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V122 APPEND PATCH - Virtual Office MVP
+# Paste at the END of outcome_v92.py, AFTER the V121 patch.
+# CEO walks the office: each AI role has a room and a desk.
+# Click a desk to inspect task, latest output, next action.
+# Routes: /office, /v122-health
+# ============================================================
+
+VERSION = "V122"
+
+_V122_OFFICE_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TVibe Office</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#94a3b8;font-size:13px;margin-bottom:12px}
+.strip{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.chip{background:#1e293b;border:1px solid #334155;border-radius:999px;padding:6px 12px;font-size:13px}
+.floor{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.room{background:#111c33;border:2px solid #334155;border-radius:14px;padding:12px;cursor:pointer;min-height:150px;position:relative}
+.room:hover{border-color:#38bdf8}.room.active{border-color:#facc15}
+.room h3{margin:0 0 2px;font-size:14px;letter-spacing:.04em}
+.role{color:#94a3b8;font-size:12px;margin-bottom:10px}
+.desk{background:#1e293b;border-radius:10px;padding:10px;text-align:center}
+.avatar{width:44px;height:44px;border-radius:50%;background:#0369a1;display:flex;align-items:center;justify-content:center;font-weight:700;margin:0 auto 6px}
+.monitor{background:#020617;border:1px solid #475569;border-radius:6px;font-size:11px;padding:6px;color:#7dd3fc;min-height:28px}
+.dot{position:absolute;top:12px;right:12px;width:10px;height:10px;border-radius:50%}
+.working{background:#22c55e}.waiting{background:#facc15}.blocked{background:#ef4444}
+.panel{background:#111c33;border:1px solid #334155;border-radius:14px;padding:16px;margin-top:14px}
+.panel h2{margin:0 0 8px;font-size:18px}.label{color:#94a3b8;font-size:12px;text-transform:uppercase;letter-spacing:.06em;margin-top:10px}
+button{background:#0284c7;color:white;border:0;border-radius:999px;padding:9px 16px;font-weight:600;cursor:pointer;margin-top:14px}
+a{color:#7dd3fc}
+</style></head><body>
+<h1>TVibe Office</h1>
+<div class="sub">CEO view. Click a desk to inspect the work. Approve before anything goes public.</div>
+<div class="strip">
+<span class="chip" id="proof">Proof: loading</span>
+<span class="chip" id="traffic">Traffic: loading</span>
+<span class="chip">Goal: 10 real users or 1 DM SETUP</span>
+<span class="chip"><a href="/ceo">CEO numbers</a></span>
+<span class="chip"><a href="/reply-tool">Reply tool</a></span>
+<span class="chip"><a href="/home">Home</a></span>
+</div>
+<div class="floor" id="floor"></div>
+<div class="panel" id="panel"></div>
+<script>
+var TEAM=[
+{id:"ceo",room:"CEO OFFICE",role:"Thang, final decision",initials:"CEO",status:"working",screen:"Approve posts, DMs, money",task:"Approve public posts and DMs, verify payments, choose direction.",output:"PCT post live. Wallet locked for $9 sessions.",next:"Post FRONTIER with link in first reply, then hunt DM targets."},
+{id:"chief",room:"CHIEF OF STAFF",role:"Manager bot",initials:"CS",status:"working",screen:"Board, reports, decisions",task:"Break goals into tasks, assign specialists, review output, report to CEO.",output:"Money sprint board is live. Prediction logged for reply sprint.",next:"Read landing delta after replies and call the next move."},
+{id:"distribution",room:"DISTRIBUTION",role:"Replies and DMs",initials:"DI",status:"working",screen:"5 replies, 20 DMs daily",task:"Borrow hot audiences: replies under token posts, DMs to people asking safe or rug.",output:"PCT post: 76 views, landing still 0 at baseline.",next:"Send candidate screenshots for scoring and reply drafts."},
+{id:"content",room:"CONTENT",role:"Posts and hooks",initials:"CO",status:"waiting",screen:"FRONTIER draft ready",task:"Verdict posts, proof posts, reply templates. English only.",output:"PCT, SI, FRONTIER drafts delivered.",next:"Waiting on CEO to post FRONTIER."},
+{id:"data",room:"DATA + PROOF",role:"Ledger and calibration",initials:"DA",status:"working",screen:"Baseline landing 6, checks 2",task:"Separate self-test from real signal. Prediction vs actual every day.",output:"Proof 5,292 resolved. OK bad 24.2% vs 58.3% base. AVOID 71.5%.",next:"Judge reply sprint by landing delta, not views."},
+{id:"qa",room:"PRODUCT QA",role:"Trust and measurement",initials:"QA",status:"waiting",screen:"V121 trust fixes",task:"Audit patches. Cached verdicts never pass the agent gate.",output:"Found cached filter.pass risk and stale proof count. Fixed in V121.",next:"Confirm V121 live, then no new features until goal gate."},
+{id:"partnership",room:"PARTNERSHIP",role:"Groups and KOLs",initials:"PA",status:"waiting",screen:"Admins first, KOLs second",task:"Telegram and Discord admins, micro-KOLs, agent builders.",output:"Target order and smallest-yes asks ready.",next:"10 outreaches this week."},
+{id:"revenue",room:"REVENUE",role:"$9 Risk Setup Session",initials:"RE",status:"working",screen:"Script and wallet ready",task:"Qualify DM SETUP, deliver Risk Rules Card, follow up in 24h.",output:"Payment flow packaged. Free check is the lead magnet.",next:"First paid session pays the internet bill."}
+];
+var floor=document.getElementById("floor"),panel=document.getElementById("panel");
+function show(m){
+  var rooms=document.querySelectorAll(".room");
+  for(var i=0;i<rooms.length;i++){rooms[i].classList.toggle("active",rooms[i].dataset.id===m.id);}
+  panel.innerHTML="<h2>"+m.room+"</h2><div>"+m.role+" | Status: "+m.status+"</div>"+
+  "<div class='label'>Current task</div><div>"+m.task+"</div>"+
+  "<div class='label'>Latest output</div><div>"+m.output+"</div>"+
+  "<div class='label'>Next action</div><div>"+m.next+"</div>"+
+  "<button id='approve'>Approve</button> <span id='approved'></span>";
+  document.getElementById("approve").onclick=function(){
+    document.getElementById("approved").textContent="Approved by CEO. Logged in this session.";
+  };
+}
+TEAM.forEach(function(m){
+  var d=document.createElement("div");d.className="room";d.dataset.id=m.id;
+  d.innerHTML="<span class='dot "+m.status+"'></span><h3>"+m.room+"</h3><div class='role'>"+m.role+"</div>"+
+  "<div class='desk'><div class='avatar'>"+m.initials+"</div><div class='monitor'>"+m.screen+"</div></div>";
+  d.onclick=function(){show(m);};
+  floor.appendChild(d);
+});
+show(TEAM[1]);
+fetch("/proof-clean").then(function(r){return r.json();}).then(function(d){
+  var n=d.all_resolved_excluding_suspect||d.resolved||d.total_resolved;
+  if(n){document.getElementById("proof").textContent="Proof: "+n+" resolved checks";}
+}).catch(function(){document.getElementById("proof").textContent="Proof: 5,292 resolved checks";});
+fetch("/tvibe-events").then(function(r){return r.json();}).then(function(d){
+  var t=d.totals||d.total||d;
+  var landing=t.landing_view||t.landing||0, checks=t.check_run||t.checks||0;
+  document.getElementById("traffic").textContent="Traffic: landing "+landing+", checks "+checks;
+}).catch(function(){document.getElementById("traffic").textContent="Traffic: see /ceo";});
+</script></body></html>"""
+
+_v122_orig_install = install
+
+
+def install(app, g=None):
+    result = _v122_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V122ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v122-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "virtual-office"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/office":
+                    resp = HTMLResponse(_V122_OFFICE_HTML)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V122ASGI):
+            app.inner = _V122ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V122ASGI)
+            mode = "middleware"
+        print("[v122] virtual office installed mode=" + mode)
+    except Exception as exc:
+        print("[v122] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
+# ============================================================
+# TVibe V123 APPEND PATCH - Real Office Workers
+# Paste at the END of outcome_v92.py, AFTER the V122 patch.
+#
+# The office stops being a picture. Background workers run on
+# the server while it is awake (cron ping keeps it awake):
+#   Data        events + proof + delta vs previous snapshot
+#   QA          checks public endpoints, status + latency
+#   Scout       DexScreener boosted Solana tokens -> liquidity
+#               filter -> TVibe /omni verdict -> reply drafts
+#   Content     turns the best scout find into a post draft
+#   Partnership daily outreach task with ready script
+#   Revenue     watches the SOL wallet for new signatures
+#   Chief       reads everything, sets the one priority
+# State persists in Upstash key office:state. Queue items wait
+# for CEO approval in /office. Nothing posts publicly by
+# itself unless X_AUTO_POST=1 and X API env keys are set.
+# Optional env: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID for
+# alerts. PUBLIC_BASE_URL overrides the public site URL.
+# Routes: /office /office/state /office/run /office/approve
+#         /office/reject /v123-health
+# ============================================================
+import base64 as _v123_base64
+import hashlib as _v123_hashlib
+import hmac as _v123_hmac
+import os as _v123_os
+import threading as _v123_threading
+import urllib.error as _v123_urlerror
+import urllib.parse as _v123_parse
+import urllib.request as _v123_request
+import uuid as _v123_uuid
+
+VERSION = "V123"
+_V123_WALLET = "3iAVBvE4aU4A5DTKCqzu6jg79UfW6aEnqUD1pjfew18n"
+_V123_BASE = (_v123_os.environ.get("PUBLIC_BASE_URL") or "https://signal-api-24q4.onrender.com").rstrip("/")
+_V123_LOCK = _v123_threading.Lock()
+_V123_STARTED = {"on": False}
+_V123_ROOMS = [
+    ("chief", "CHIEF OF STAFF", "Manager bot", "CS"),
+    ("distribution", "DISTRIBUTION", "Scout + replies + DMs", "DI"),
+    ("content", "CONTENT", "Posts and hooks", "CO"),
+    ("data", "DATA + PROOF", "Ledger and calibration", "DA"),
+    ("qa", "PRODUCT QA", "Trust and measurement", "QA"),
+    ("partnership", "PARTNERSHIP", "Groups and KOLs", "PA"),
+    ("revenue", "REVENUE", "$9 Risk Setup Session", "RE"),
+]
+
+
+def _v123_now():
+    return int(time.time())
+
+
+def _v123_default_state():
+    return {
+        "version": VERSION,
+        "updated_at": 0,
+        "metrics": {},
+        "prev_metrics": {},
+        "workers": {
+            room_id: {"room": room, "role": role, "initials": initials,
+                      "status": "waiting", "screen": "Not run yet",
+                      "task": "", "output": "", "next": "",
+                      "last_run": 0, "last_error": None, "runs": 0}
+            for room_id, room, role, initials in _V123_ROOMS
+        },
+        "queue": [],
+        "seen_mints": [],
+        "wallet": {"balance_sol": None, "latest_signature": None, "checked_at": 0},
+        "log": [],
+        "config": {
+            "telegram": bool(_v123_os.environ.get("TELEGRAM_BOT_TOKEN") and _v123_os.environ.get("TELEGRAM_CHAT_ID")),
+            "x_auto_post": (_v123_os.environ.get("X_AUTO_POST") or "") == "1" and bool(
+                _v123_os.environ.get("X_API_KEY") and _v123_os.environ.get("X_ACCESS_TOKEN")),
+        },
+    }
+
+
+_V123_STATE = _v123_default_state()
+
+
+def _v123_upstash_cmd(cmd):
+    base, tok = _v100_upstash_conf()
+    if not base or not tok:
+        return None
+    req = _v123_request.Request(
+        base,
+        data=json.dumps(cmd).encode(),
+        headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with _v123_request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode()).get("result")
+
+
+def _v123_load_state():
+    global _V123_STATE
+    try:
+        raw = _v123_upstash_cmd(["GET", "office:state"])
+        if raw:
+            saved = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(saved, dict) and saved.get("workers"):
+                merged = _v123_default_state()
+                merged.update(saved)
+                for room_id, room, role, initials in _V123_ROOMS:
+                    merged["workers"].setdefault(room_id, _v123_default_state()["workers"][room_id])
+                _V123_STATE = merged
+    except Exception as exc:
+        print("[v123] load state failed: " + type(exc).__name__)
+    _V123_STATE["config"] = _v123_default_state()["config"]
+    return _V123_STATE
+
+
+def _v123_save_state():
+    _V123_STATE["updated_at"] = _v123_now()
+    _V123_STATE["queue"] = _V123_STATE.get("queue", [])[:60]
+    _V123_STATE["log"] = _V123_STATE.get("log", [])[:80]
+    _V123_STATE["seen_mints"] = _V123_STATE.get("seen_mints", [])[-300:]
+    try:
+        _v123_upstash_cmd(["SET", "office:state", json.dumps(_V123_STATE)])
+    except Exception as exc:
+        print("[v123] save state failed: " + type(exc).__name__)
+
+
+def _v123_log(text):
+    _V123_STATE.setdefault("log", []).insert(0, {"at": _v123_now(), "text": str(text)[:240]})
+
+
+def _v123_http_json(url, timeout=15, data=None, headers=None):
+    req = _v123_request.Request(
+        url,
+        data=json.dumps(data).encode() if data is not None else None,
+        headers=dict({"User-Agent": "TVibeOffice/1.0", "Content-Type": "application/json"}, **(headers or {})),
+        method="POST" if data is not None else "GET",
+    )
+    with _v123_request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode(errors="ignore") or "{}")
+
+
+def _v123_worker(room_id, status, screen, task, output, next_action, error=None):
+    w = _V123_STATE["workers"][room_id]
+    w.update({
+        "status": status, "screen": str(screen)[:120], "task": str(task)[:300],
+        "output": str(output)[:500], "next": str(next_action)[:300],
+        "last_run": _v123_now(), "last_error": error,
+    })
+    w["runs"] = int(w.get("runs") or 0) + 1
+
+
+def _v123_add_queue(item):
+    for old in _V123_STATE.get("queue", []):
+        if old.get("id") == item.get("id"):
+            return False
+    item.setdefault("status", "pending_approval")
+    item.setdefault("created_at", _v123_now())
+    _V123_STATE.setdefault("queue", []).insert(0, item)
+    _v123_log("Queue: " + str(item.get("title") or item.get("id")))
+    return True
+
+
+# ---------------- Workers ----------------
+
+def _v123_data_worker():
+    events = _v117_report()
+    today = events.get("today") or {}
+    total = events.get("total") or {}
+    proof = _v114_proof_clean(_v100_fetch_ledger())
+    clean = proof.get("clean_excluding_suspect") or {}
+    metrics = {
+        "landing_today": int(today.get("landing_view") or 0),
+        "checks_today": int(today.get("check_run") or 0),
+        "landing_total": int(total.get("landing_view") or 0),
+        "checks_total": int(total.get("check_run") or 0),
+        "copy_today": int(today.get("copy_summary") or 0),
+        "resolved": int(proof.get("all_resolved_excluding_suspect") or 0),
+        "ok_bad_rate": (clean.get("ok") or {}).get("bad_rate"),
+        "base_bad_rate": (clean.get("base") or {}).get("bad_rate"),
+        "avoid_bad_rate": (clean.get("avoid") or {}).get("bad_rate"),
+    }
+    prev = _V123_STATE.get("metrics") or {}
+    if prev:
+        _V123_STATE["prev_metrics"] = prev
+    _V123_STATE["metrics"] = metrics
+    d_landing = metrics["landing_total"] - int(prev.get("landing_total") or metrics["landing_total"])
+    d_checks = metrics["checks_total"] - int(prev.get("checks_total") or metrics["checks_total"])
+    if metrics["landing_today"] == 0 and metrics["checks_today"] == 0:
+        call = "No traffic today. Distribution is the bottleneck, not the product."
+    elif metrics["landing_today"] > 0 and metrics["checks_today"] == 0:
+        call = "People land but do not check. Home friction or weak first screen."
+    else:
+        call = "Traffic is moving. Push DM SETUP while intent is warm."
+    _v123_worker(
+        "data", "working",
+        "Landing %d today, checks %d today" % (metrics["landing_today"], metrics["checks_today"]),
+        "Measure real signal, separate self-test, track proof.",
+        "Total landing %d (+%d), total checks %d (+%d), resolved %d. %s" % (
+            metrics["landing_total"], d_landing, metrics["checks_total"], d_checks,
+            metrics["resolved"], call),
+        "Report delta after every distribution push.",
+    )
+    return metrics
+
+
+def _v123_qa_worker():
+    paths = ["/home", "/office", "/reply-tool", "/tvibe-events", "/proof-clean", "/automation/status"]
+    results = []
+    bad = []
+    for path in paths:
+        started = time.time()
+        try:
+            req = _v123_request.Request(_V123_BASE + path, headers={"User-Agent": "TVibeOfficeQA/1.0"})
+            with _v123_request.urlopen(req, timeout=20) as resp:
+                status = resp.status
+                resp.read(2048)
+        except _v123_urlerror.HTTPError as exc:
+            status = exc.code
+        except Exception:
+            status = 0
+        ms = int((time.time() - started) * 1000)
+        results.append("%s %s %dms" % (path, status, ms))
+        if status != 200:
+            bad.append(path)
+    _v123_worker(
+        "qa", "blocked" if bad else "working",
+        "All endpoints 200" if not bad else "Broken: " + ", ".join(bad),
+        "Audit public endpoints and trust rules.",
+        "; ".join(results),
+        "Fix broken endpoints first." if bad else "No action. Keep cached verdicts out of the agent gate.",
+        error=("broken:" + ",".join(bad)) if bad else None,
+    )
+    return {"bad": bad, "results": results}
+
+
+def _v123_reason(data):
+    for key in ("blockers", "cautions"):
+        values = data.get(key)
+        if isinstance(values, list) and values:
+            first = values[0]
+            text = first if isinstance(first, str) else str((first or {}).get("text") or first)
+            return text.strip().rstrip(".")[:150]
+    return str(data.get("plain_english") or "Unknowns remain, check the full verdict").strip().rstrip(".")[:150]
+
+
+def _v123_scout_worker():
+    _, boosts = _v123_http_json("https://api.dexscreener.com/token-boosts/latest/v1", timeout=15)
+    if isinstance(boosts, dict):
+        boosts = boosts.get("boosts") or boosts.get("data") or []
+    seen = set(_V123_STATE.get("seen_mints") or [])
+    candidates = []
+    for entry in boosts or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("chainId") or "").lower() != "solana":
+            continue
+        mint = str(entry.get("tokenAddress") or "")
+        if len(mint) < 32 or mint in seen:
+            continue
+        candidates.append(mint)
+        if len(candidates) >= 12:
+            break
+    scored = []
+    for mint in candidates:
+        try:
+            _, payload = _v123_http_json("https://api.dexscreener.com/latest/dex/tokens/" + mint, timeout=15)
+            pairs = [p for p in (payload.get("pairs") or []) if str(p.get("chainId") or "").lower() == "solana"]
+            if not pairs:
+                continue
+            pair = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
+            liquidity = float((pair.get("liquidity") or {}).get("usd") or 0)
+            volume = float((pair.get("volume") or {}).get("h24") or 0)
+            symbol = str((pair.get("baseToken") or {}).get("symbol") or "TOKEN").replace("$", "")[:16]
+            if liquidity >= 10000 and volume >= 10000:
+                scored.append({"mint": mint, "symbol": symbol, "liquidity": liquidity, "volume": volume})
+        except Exception:
+            continue
+    scored.sort(key=lambda x: x["volume"], reverse=True)
+    added = 0
+    for cand in scored[:3]:
+        mint = cand["mint"]
+        _V123_STATE.setdefault("seen_mints", []).append(mint)
+        try:
+            _, data = _v123_http_json(_V123_BASE + "/omni?mint=" + _v123_parse.quote(mint), timeout=45)
+        except Exception as exc:
+            _v123_log("Scout omni failed for " + cand["symbol"] + ": " + type(exc).__name__)
+            continue
+        verdict = str(data.get("display_label") or data.get("verdict") or "UNKNOWN").upper()
+        risk = data.get("risk_score")
+        if risk is None:
+            risk = (data.get("decision") or {}).get("risk_score")
+        if verdict == "UNKNOWN" or risk is None:
+            continue
+        reason = _v123_reason(data)
+        link = _V123_BASE + "/home?mint=" + mint
+        draft = (
+            "Ran $%s through TVibe: %s, risk %s/100.\n"
+            "Main flag: %s.\n"
+            "Risk filter, not a buy signal. Check any Solana mint: %s"
+            % (cand["symbol"], verdict, risk, reason, link)
+        )
+        if _v123_add_queue({
+            "id": "reply:" + mint,
+            "type": "reply_draft",
+            "title": "$%s %s risk %s" % (cand["symbol"], verdict, risk),
+            "mint": mint, "symbol": cand["symbol"], "verdict": verdict, "risk": risk, "reason": reason,
+            "liquidity": cand["liquidity"], "volume": cand["volume"],
+            "draft": draft,
+            "instruction": "Find a hot $%s post on X, paste this reply, or DM it to someone asking safe or rug." % cand["symbol"],
+        }):
+            added += 1
+    _v123_worker(
+        "distribution", "working" if added else "waiting",
+        "%d new reply drafts ready" % added if added else "Scout found no qualified token",
+        "Find hot Solana tokens, check them, prepare replies and DMs.",
+        "Scanned %d boosted mints, %d passed liquidity and volume filters, %d drafts queued." % (
+            len(candidates), len(scored), added),
+        "CEO approves drafts, then posts replies under hot token posts." if added else "Scout runs again in 6 hours.",
+    )
+    return {"candidates": len(candidates), "qualified": len(scored), "drafts": added}
+
+
+def _v123_content_worker():
+    today = time.strftime("%Y%m%d", time.gmtime(time.time() + 7 * 3600))
+    post_id = "post:" + today
+    if any(q.get("id") == post_id for q in _V123_STATE.get("queue", [])):
+        _v123_worker("content", "waiting", "Today post draft already queued",
+                     "Turn scout finds into verdict posts.",
+                     "One post draft per day is enough until distribution proves itself.",
+                     "CEO posts the approved draft, link in first reply.")
+        return {"created": 0}
+    drafts = [q for q in _V123_STATE.get("queue", []) if q.get("type") == "reply_draft"]
+    if not drafts:
+        _v123_worker("content", "waiting", "Waiting for scout finds",
+                     "Turn scout finds into verdict posts.",
+                     "No qualified token yet.",
+                     "Scout will feed this desk.")
+        return {"created": 0}
+    best = max(drafts, key=lambda q: float(q.get("volume") or 0))
+    metrics = _V123_STATE.get("metrics") or {}
+    resolved = metrics.get("resolved") or "thousands of"
+    draft = (
+        "$%s is getting attention. TVibe verdict: %s, risk %s/100.\n\n"
+        "Liquidity $%s, 24h volume $%s. Main flag: %s.\n\n"
+        "Measured against %s resolved checks, not vibes. Age and hype are not safety.\n"
+        "Full check in the first reply."
+        % (best.get("symbol"), best.get("verdict"), best.get("risk"),
+           format(int(float(best.get("liquidity") or 0)), ","),
+           format(int(float(best.get("volume") or 0)), ","),
+           _v123_reason({"plain_english": best.get("draft", "").split("Main flag:")[-1].split("\n")[0]}),
+           resolved)
+    )
+    _v123_add_queue({
+        "id": post_id, "type": "post_draft",
+        "title": "Daily post: $" + str(best.get("symbol")),
+        "mint": best.get("mint"), "symbol": best.get("symbol"),
+        "draft": draft,
+        "instruction": "Post this. First reply: free check link " + _V123_BASE + "/home?mint=" + str(best.get("mint")) + " plus DM SETUP offer.",
+    })
+    _v123_worker("content", "working", "Post draft ready: $" + str(best.get("symbol")),
+                 "Turn scout finds into verdict posts.",
+                 draft[:300],
+                 "CEO approves and posts, link in first reply.")
+    return {"created": 1}
+
+
+def _v123_partnership_worker():
+    targets = [
+        ("Telegram group admins", "Want me to run 5 free risk checks for your group this week? Plain English verdicts, no shilling, your members just drop mints."),
+        ("Discord server mods", "I built a free Solana risk filter measured against resolved outcomes. Want 5 free checks for your server this week?"),
+        ("Micro-KOLs posting mints", "Send me one mint you are watching, I will run a free risk check and give you the plain-English verdict."),
+        ("Agent builders", "TVibe is a free Solana risk gate for agents: verdict, risk score, measured calibration. Want the MCP endpoint?"),
+    ]
+    day = int(time.strftime("%j", time.gmtime(time.time() + 7 * 3600)))
+    label, script = targets[day % len(targets)]
+    today = time.strftime("%Y%m%d", time.gmtime(time.time() + 7 * 3600))
+    _v123_add_queue({
+        "id": "outreach:" + today, "type": "outreach_task",
+        "title": "Outreach: " + label, "draft": script,
+        "instruction": "Send this to 5 " + label.lower() + " today. Log replies in chat with Chief of Staff.",
+    })
+    _v123_worker("partnership", "working", "Today target: " + label,
+                 "Borrow audiences through groups, KOLs and agent builders.",
+                 script,
+                 "CEO sends 5 outreaches. Smallest yes first.")
+    return {"target": label}
+
+
+def _v123_rpc(method, params):
+    url = (_v123_os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com").strip()
+    _, payload = _v123_http_json(url, timeout=20, data={
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+    })
+    return payload.get("result")
+
+
+def _v123_revenue_worker():
+    balance = _v123_rpc("getBalance", [_V123_WALLET])
+    lamports = int((balance or {}).get("value") or 0)
+    signatures = _v123_rpc("getSignaturesForAddress", [_V123_WALLET, {"limit": 5}]) or []
+    latest = str(signatures[0].get("signature")) if signatures else None
+    wallet = _V123_STATE.setdefault("wallet", {})
+    previous = wallet.get("latest_signature")
+    new_payment = bool(latest and previous and latest != previous)
+    wallet.update({
+        "balance_sol": round(lamports / 1000000000.0, 6),
+        "latest_signature": latest,
+        "checked_at": _v123_now(),
+    })
+    if new_payment:
+        _v123_add_queue({
+            "id": "payment:" + latest, "type": "payment_alert",
+            "title": "New wallet activity, verify payment",
+            "draft": "New signature on the $9 wallet: " + latest,
+            "instruction": "Verify amount and sender, then deliver the Risk Rules Card and follow up in 24h.",
+        })
+    _v123_worker(
+        "revenue", "working",
+        "Wallet %.4f SOL" % wallet["balance_sol"],
+        "Watch the $9 wallet, qualify DM SETUP, deliver sessions.",
+        "Balance %.6f SOL. Latest signature %s.%s" % (
+            wallet["balance_sol"], (latest or "none")[:16],
+            " NEW activity since last check." if new_payment else ""),
+        "Verify the new payment now." if new_payment else "First DM SETUP is still the goal.",
+    )
+    return {"balance_sol": wallet["balance_sol"], "new_activity": new_payment}
+
+
+def _v123_chief_worker():
+    metrics = _V123_STATE.get("metrics") or {}
+    pending = [q for q in _V123_STATE.get("queue", []) if q.get("status") == "pending_approval"]
+    payments = [q for q in pending if q.get("type") == "payment_alert"]
+    qa_bad = (_V123_STATE["workers"].get("qa") or {}).get("last_error")
+    if payments:
+        priority = "Verify the new wallet activity first. Money before everything."
+    elif qa_bad:
+        priority = "Fix the broken endpoint QA found. A dead link kills every reply."
+    elif pending:
+        priority = "Approve and ship %d queued item(s). Drafts do not earn, posted replies do." % len(pending)
+    elif int(metrics.get("landing_today") or 0) == 0:
+        priority = "No landin
+        # ============================================================
+# TVibe V124 APPEND PATCH - X OAuth 2.0 posting
+# Paste at the END of outcome_v92.py, AFTER the V123 patch.
+# New X apps cannot use OAuth 1.0a. This replaces the V123
+# _v123_x_post with OAuth 2.0 + PKCE + refresh token.
+#
+# Render env needed:
+#   X_CLIENT_ID, X_CLIENT_SECRET, X_AUTO_POST=1
+# X app callback URL must be exactly:
+#   https://signal-api-24q4.onrender.com/x/callback
+# Connect once: /x/connect?key=YOUR_CRON_KEY
+# Check:        /x/status
+# Tokens persist in Upstash key x:oauth.
+# Routes: /x/connect /x/callback /x/status /v124-health
+# ============================================================
+import base64 as _v124_base64
+import hashlib as _v124_hashlib
+import os as _v124_os
+import secrets as _v124_secrets
+import urllib.parse as _v124_parse
+
+VERSION = "V124"
+_V124_REDIRECT = _V123_BASE + "/x/callback"
+_V124_SCOPES = "tweet.read tweet.write users.read offline.access"
+_V124_PENDING = {}
+
+
+def _v124_client():
+    return (
+        (_v124_os.environ.get("X_CLIENT_ID") or "").strip(),
+        (_v124_os.environ.get("X_CLIENT_SECRET") or "").strip(),
+    )
+
+
+def _v124_store_tokens(payload):
+    tokens = {
+        "access_token": payload.get("access_token"),
+        "refresh_token": payload.get("refresh_token"),
+        "expires_at": _v123_now() + int(payload.get("expires_in") or 7200),
+        "scope": payload.get("scope"),
+        "stored_at": _v123_now(),
+    }
+    try:
+        _v123_upstash_cmd(["SET", "x:oauth", json.dumps(tokens)])
+    except Exception as exc:
+        print("[v124] store tokens failed: " + type(exc).__name__)
+    return tokens
+
+
+def _v124_load_tokens():
+    try:
+        raw = _v123_upstash_cmd(["GET", "x:oauth"])
+        if raw:
+            return json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        pass
+    return None
+
+
+def _v124_token_request(form):
+    client_id, client_secret = _v124_client()
+    if not client_id or not client_secret:
+        raise RuntimeError("missing_x_client_env")
+    basic = _v124_base64.b64encode((client_id + ":" + client_secret).encode()).decode()
+    req = _v123_request.Request(
+        "https://api.twitter.com/2/oauth2/token",
+        data=_v124_parse.urlencode(form).encode(),
+        headers={
+            "Authorization": "Basic " + basic,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "TVibeOffice/1.0",
+        },
+        method="POST",
+    )
+    with _v123_request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode(errors="ignore") or "{}")
+
+
+def _v124_access_token():
+    tokens = _v124_load_tokens()
+    if not tokens or not tokens.get("access_token"):
+        return None, "x_not_connected_open_/x/connect"
+    if int(tokens.get("expires_at") or 0) > _v123_now() + 120:
+        return tokens["access_token"], None
+    refresh = tokens.get("refresh_token")
+    if not refresh:
+        return None, "x_token_expired_no_refresh_reconnect"
+    try:
+        payload = _v124_token_request({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+            "client_id": _v124_client()[0],
+        })
+    except Exception as exc:
+        return None, "x_refresh_failed:" + type(exc).__name__
+    if not payload.get("access_token"):
+        return None, "x_refresh_failed:" + str(payload)[:160]
+    if not payload.get("refresh_token"):
+        payload["refresh_token"] = refresh
+    return _v124_store_tokens(payload)["access_token"], None
+
+
+def _v123_x_post(text):
+    if (_v124_os.environ.get("X_AUTO_POST") or "") != "1":
+        return {"posted": False, "reason": "X_AUTO_POST_not_enabled"}
+    access_token, error = _v124_access_token()
+    if error:
+        return {"posted": False, "reason": error}
+    try:
+        status, payload = _v123_http_json(
+            "https://api.twitter.com/2/tweets",
+            timeout=20,
+            data={"text": str(text)[:280]},
+            headers={"Authorization": "Bearer " + access_token},
+        )
+        return {"posted": status in (200, 201), "status": status, "payload": payload}
+    except Exception as exc:
+        return {"posted": False, "reason": type(exc).__name__ + ": " + str(exc)[:160]}
+
+
+def _v124_connect_url():
+    client_id, _ = _v124_client()
+    if not client_id:
+        return None, "missing_X_CLIENT_ID_env"
+    state = _v124_secrets.token_urlsafe(24)
+    verifier = _v124_secrets.token_urlsafe(64)
+    challenge = _v124_base64.urlsafe_b64encode(
+        _v124_hashlib.sha256(verifier.encode()).digest()
+    ).decode().rstrip("=")
+    pending = {"state": state, "verifier": verifier, "expires_at": _v123_now() + 600}
+    _V124_PENDING.clear()
+    _V124_PENDING.update(pending)
+    try:
+        _v123_upstash_cmd(["SET", "x:oauth_pending", json.dumps(pending)])
+    except Exception:
+        pass
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": _V124_REDIRECT,
+        "scope": _V124_SCOPES,
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    return "https://twitter.com/i/oauth2/authorize?" + _v124_parse.urlencode(params), None
+
+
+def _v124_callback(query):
+    params = _v124_parse.parse_qs(query)
+    code = (params.get("code") or [""])[0]
+    state = (params.get("state") or [""])[0]
+    pending = dict(_V124_PENDING)
+    if not pending:
+        try:
+            raw = _v123_upstash_cmd(["GET", "x:oauth_pending"])
+            if raw:
+                pending = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            pending = {}
+    if not code:
+        return {"ok": False, "error": "missing_code", "detail": str(params)[:200]}
+    if not pending or state != pending.get("state"):
+        return {"ok": False, "error": "bad_state_open_/x/connect_again"}
+    if int(pending.get("expires_at") or 0) < _v123_now():
+        return {"ok": False, "error": "connect_expired_open_/x/connect_again"}
+    try:
+        payload = _v124_token_request({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": _V124_REDIRECT,
+            "code_verifier": pending.get("verifier"),
+            "client_id": _v124_client()[0],
+        })
+    except Exception as exc:
+        return {"ok": False, "error": "token_exchange_failed:" + type(exc).__name__}
+    if not payload.get("access_token"):
+        return {"ok": False, "error": "token_exchange_failed", "detail": str(payload)[:200]}
+    _v124_store_tokens(payload)
+    _V124_PENDING.clear()
+    return {"ok": True, "connected": True, "scope": payload.get("scope"),
+            "has_refresh_token": bool(payload.get("refresh_token"))}
+
+
+def _v124_status():
+    client_id, client_secret = _v124_client()
+    tokens = _v124_load_tokens() or {}
+    return {
+        "ok": True,
+        "version": VERSION,
+        "client_id_set": bool(client_id),
+        "client_secret_set": bool(client_secret),
+        "auto_post_enabled": (_v124_os.environ.get("X_AUTO_POST") or "") == "1",
+        "connected": bool(tokens.get("access_token")),
+        "has_refresh_token": bool(tokens.get("refresh_token")),
+        "token_expires_at": tokens.get("expires_at"),
+        "redirect_uri": _V124_REDIRECT,
+        "scopes": _V124_SCOPES,
+    }
+
+
+_v124_orig_install = install
+
+
+def install(app, g=None):
+    result = _v124_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+        class _V124ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" and path == "/v124-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "x-oauth2-posting"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/x/status":
+                    import asyncio as _asyncio
+                    report = await _asyncio.get_event_loop().run_in_executor(None, _v124_status)
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/x/connect":
+                    if not _v111_key_ok(scope):
+                        resp = JSONResponse({"ok": False, "error": "bad_key"}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+                    import asyncio as _asyncio
+                    url, error = await _asyncio.get_event_loop().run_in_executor(None, _v124_connect_url)
+                    if error:
+                        resp = JSONResponse({"ok": False, "error": error}, status_code=400)
+                    else:
+                        resp = RedirectResponse(url, status_code=302)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/x/callback":
+                    import asyncio as _asyncio
+                    query = (scope.get("query_string") or b"").decode(errors="ignore")
+                    report = await _asyncio.get_event_loop().run_in_executor(
+                        None, lambda: _v124_callback(query))
+                    if report.get("ok"):
+                        resp = HTMLResponse(
+                            "<h1>X connected</h1><p>TVibe can now post after CEO approval.</p>"
+                            "<p><a href='/office'>Open TVibe Office</a></p>"
+                        )
+                    else:
+                        resp = JSONResponse(report, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V124ASGI):
+            app.inner = _V124ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V124ASGI)
+            mode = "middleware"
+        print("[v124] x oauth2 posting installed mode=" + mode)
+    except Exception as exc:
+        print("[v124] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
