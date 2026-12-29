@@ -6446,3 +6446,268 @@ def install(app, g=None):
     except Exception as exc:
         print("[v127] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V129 APPEND PATCH - Clean draft reasons + scout reset
+# Paste at END of outcome_v92.py, AFTER V127.
+# (Includes everything V128 had; skip V128 if not pasted yet.)
+# Problems seen in live drafts:
+# 1. "Main flag" embedded the whole plain_english summary, so
+#    drafts showed two different risk numbers and two
+#    liquidity numbers.
+# 2. $JUP draft said OK while its own text said the verdict
+#    was capped to caution for unresolved unknowns.
+# Fixes:
+# - _v123_reason returns one clean flag sentence.
+# - Capped-to-caution verdicts display CAUTION, never OK.
+# - Risk shown as one integer everywhere.
+# - Office gets "Reset scout drafts": clears seen mints and
+#   pending scout drafts so clean ones regenerate.
+# Routes: /office, /office/reset-scout, /v129-health
+# ============================================================
+import re as _v129_re
+import time as _v129_time
+
+VERSION = "V129"
+
+_V129_SKIP_SYMBOLS = {
+    "SOL", "NEAR", "KMNO", "PUMP", "JUP", "RAY", "PYTH", "BONK",
+    "WIF", "POPCAT", "MEW", "JTO", "ORCA", "DRIFT", "ETH", "BTC",
+    "XRP", "DOGE", "ADA", "LINK", "AVAX", "SUI", "HNT", "RENDER",
+    "RNDR", "IO", "GRASS", "USDC", "USDT", "WSOL",
+}
+
+
+def _v123_reason(data):
+    for key in ("blockers", "cautions"):
+        values = data.get(key)
+        if isinstance(values, list) and values:
+            first = values[0]
+            text = first if isinstance(first, str) else str((first or {}).get("text") or first)
+            text = text.strip().rstrip(".")
+            if text:
+                return text[:150]
+    text = str(data.get("plain_english") or "").strip()
+    if not text:
+        return "Unknowns remain, check the full verdict"
+    capped = "capped" in text.lower() and "caution" in text.lower()
+    # Drop the embedded liquidity/risk segment and parentheticals.
+    text = _v129_re.sub(r"Liquidity \$[\d,]+, risk [\d.]+/100\.?", "", text)
+    text = _v129_re.sub(r"\([^)]*\)", "", text)
+    # Drop leading "SYMBOL: VERDICT ." prefix.
+    text = _v129_re.sub(r"^[^:]{1,20}:\s*[A-Za-z\- ]+\.\s*", "", text)
+    sentences = [s.strip() for s in text.split(".") if s.strip()]
+    reason = sentences[0] if sentences else "Unknowns remain, check the full verdict"
+    if "no major red flags" in reason.lower():
+        reason = "no major red flags in the data we could verify"
+    if capped:
+        reason = reason + "; verdict capped to caution, some data unverified"
+    return reason[:170]
+
+
+def _v129_verdict(data):
+    verdict = str(data.get("display_label") or data.get("verdict") or "UNKNOWN").upper()
+    plain = str(data.get("plain_english") or "").lower()
+    if verdict == "OK" and "capped" in plain and "caution" in plain:
+        verdict = "CAUTION"
+    return verdict
+
+
+def _v129_omni(mint):
+    url = _V123_BASE + "/omni?mint=" + _v123_parse.quote(mint)
+    last_exc = None
+    for attempt in range(2):
+        try:
+            _, data = _v123_http_json(url, timeout=45)
+            return data
+        except Exception as exc:
+            last_exc = exc
+            code = getattr(exc, "code", None)
+            if code is not None and code < 500:
+                break
+            if attempt == 0:
+                _v129_time.sleep(3)
+    raise last_exc
+
+
+def _v129_omni_error_text(exc):
+    code = getattr(exc, "code", None)
+    body = ""
+    try:
+        body = exc.read().decode(errors="ignore")[:160]
+    except Exception:
+        body = ""
+    return "HTTP %s %s" % (code, body) if code else type(exc).__name__
+
+
+def _v123_scout_worker():
+    seen = set(_V123_STATE.get("seen_mints") or [])
+    merged = {}
+    errors = []
+    for name, fetch in (("birdeye", _v127_from_birdeye),
+                        ("geckoterminal", _v127_from_geckoterminal),
+                        ("dexscreener", _v127_from_dexscreener)):
+        try:
+            rows = fetch()
+            _v123_log("Scout source %s: %d tokens" % (name, len(rows)))
+            for row in rows:
+                old = merged.get(row["mint"])
+                if old is None or row["volume"] > old["volume"]:
+                    merged[row["mint"]] = row
+            if merged:
+                break
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            errors.append("%s:%s" % (name, code or type(exc).__name__))
+            continue
+    candidates = [
+        row for mint, row in merged.items()
+        if mint not in seen and mint not in _V127_EXCLUDE_MINTS
+        and str(row.get("symbol") or "").upper() not in _V129_SKIP_SYMBOLS
+    ]
+    scored = [c for c in candidates if c["liquidity"] >= 10000 and c["volume"] >= 10000]
+    scored.sort(key=lambda x: x["volume"], reverse=True)
+    added = 0
+    tried = 0
+    for cand in scored[:8]:
+        if added >= 3:
+            break
+        tried += 1
+        mint = cand["mint"]
+        try:
+            data = _v129_omni(mint)
+        except Exception as exc:
+            _v123_log("Scout omni failed for " + cand["symbol"] + ": " + _v129_omni_error_text(exc))
+            continue
+        verdict = _v129_verdict(data)
+        risk = data.get("risk_score")
+        if risk is None:
+            risk = (data.get("decision") or {}).get("risk_score")
+        if verdict == "UNKNOWN" or risk is None:
+            _v123_log("Scout omni no verdict for " + cand["symbol"])
+            continue
+        risk = int(round(float(risk)))
+        _V123_STATE.setdefault("seen_mints", []).append(mint)
+        reason = _v123_reason(data)
+        link = _V123_BASE + "/home?mint=" + mint
+        draft = (
+            "Ran $%s through TVibe: %s, risk %d/100.\n"
+            "Main flag: %s.\n"
+            "Risk filter, not a buy signal. Check any Solana mint: %s"
+            % (cand["symbol"], verdict, risk, reason, link)
+        )
+        if _v123_add_queue({
+            "id": "reply:" + mint,
+            "type": "reply_draft",
+            "title": "$%s %s risk %d" % (cand["symbol"], verdict, risk),
+            "mint": mint, "symbol": cand["symbol"], "verdict": verdict, "risk": risk, "reason": reason,
+            "liquidity": cand["liquidity"], "volume": cand["volume"],
+            "draft": draft,
+            "instruction": "Find a hot $%s post on X, paste this reply, or DM it to someone asking safe or rug." % cand["symbol"],
+        }):
+            added += 1
+    if not merged:
+        _v123_worker(
+            "distribution", "waiting",
+            "All scout sources failed",
+            "Find hot Solana tokens, check them, prepare replies and DMs.",
+            "Sources failed: " + (", ".join(errors) or "none returned tokens"),
+            "Scout retries next run. Check BIRDEYE_API_KEY if birdeye keeps failing.",
+            error=", ".join(errors) or None,
+        )
+        return {"candidates": 0, "qualified": 0, "drafts": 0, "errors": errors}
+    _v123_worker(
+        "distribution", "working" if added else "waiting",
+        "%d new reply drafts ready" % added if added else "Scout found no qualified token",
+        "Find hot Solana tokens, check them, prepare replies and DMs.",
+        "Scanned %d trending mints, %d passed filters, tried %d omni checks, %d drafts queued." % (
+            len(candidates), len(scored), tried, added),
+        "CEO approves drafts, then posts replies under hot token posts." if added else "Check omni errors in office log.",
+    )
+    return {"candidates": len(candidates), "qualified": len(scored), "drafts": added, "errors": errors}
+
+
+def _v129_reset_scout():
+    _v123_load_state()
+    queue = _V123_STATE.get("queue", [])
+    kept = []
+    removed = 0
+    for item in queue:
+        item_id = str(item.get("id") or "")
+        is_scout = item.get("type") == "reply_draft" or (
+            item.get("type") == "post_draft" and item_id.startswith("post:")
+            and not item_id.startswith("post:test"))
+        if is_scout and item.get("status") == "pending_approval":
+            removed += 1
+            continue
+        kept.append(item)
+    _V123_STATE["queue"] = kept
+    _V123_STATE["seen_mints"] = []
+    _v123_log("Scout reset: removed %d drafts, cleared seen mints" % removed)
+    _v123_save_state()
+    return {"ok": True, "removed": removed}
+
+
+_V129_OFFICE_HTML = _V126_OFFICE_HTML.replace(
+    "function runNow(){",
+    "function resetScout(){if(!confirm('Clear scout drafts and seen mints?'))return;"
+    "fetch(\"/office/reset-scout?key=\"+encodeURIComponent(key()))"
+    ".then(function(r){return r.json();}).then(function(d){"
+    "if(!d.ok){alert(\"Reset failed: \"+(d.error||\"unknown\"));localStorage.removeItem(\"tvibe_ceo_key\");}"
+    "load();});}\n"
+    "function runNow(){",
+    1,
+).replace(
+    '"<button onclick=\'seedTest()\'>Seed test post</button>"+',
+    '"<button onclick=\'seedTest()\'>Seed test post</button>"+"<button onclick=\'resetScout()\'>Reset scout drafts</button>"+',
+    1,
+)
+
+_v129_orig_install = install
+
+
+def install(app, g=None):
+    result = _v129_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V129ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" and path == "/v129-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION,
+                                         "feature": "clean-drafts+scout-reset"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office":
+                    resp = HTMLResponse(_V129_OFFICE_HTML)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office/reset-scout":
+                    if not _v111_key_ok(scope):
+                        resp = JSONResponse({"ok": False, "error": "bad_key"}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+                    import asyncio as _asyncio
+                    result_reset = await _asyncio.to_thread(_v129_reset_scout)
+                    resp = JSONResponse(result_reset)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V129ASGI):
+            app.inner = _V129ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V129ASGI)
+            mode = "middleware"
+        print("[v129] clean drafts + scout reset installed mode=" + mode)
+    except Exception as exc:
+        print("[v129] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
