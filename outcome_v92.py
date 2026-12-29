@@ -6223,3 +6223,226 @@ def install(app, g=None):
     except Exception as exc:
         print("[v126] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V127 APPEND PATCH - Scout multi-source (no DexScreener
+# dependency). Paste at END of outcome_v92.py, AFTER V126.
+# DexScreener 429s the Render IP on every endpoint, so scout
+# now tries, in order:
+#   1. Birdeye token_trending (uses BIRDEYE_API_KEY env)
+#   2. GeckoTerminal trending_pools (free, no key)
+#   3. DexScreener token-boosts (old path, last resort)
+# Liquidity/volume come from the source itself, so the old
+# per-token DexScreener call is gone too.
+# Route: /v127-health
+# ============================================================
+import os as _v127_os
+
+VERSION = "V127"
+
+_V127_EXCLUDE_MINTS = {
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+    "So11111111111111111111111111111111111111112",   # wSOL
+}
+
+
+def _v127_num(value):
+    try:
+        return float(value or 0)
+    except Exception:
+        return 0.0
+
+
+def _v127_from_birdeye():
+    key = (_v127_os.environ.get("BIRDEYE_API_KEY") or "").split(",")[0].strip()
+    if not key:
+        raise RuntimeError("no BIRDEYE_API_KEY")
+    url = ("https://public-api.birdeye.so/defi/token_trending"
+           "?sort_by=rank&sort_type=asc&offset=0&limit=20")
+    _, payload = _v123_http_json(
+        url, timeout=15,
+        headers={"X-API-KEY": key, "x-chain": "solana", "accept": "application/json"},
+    )
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    tokens = []
+    if isinstance(data, dict):
+        tokens = data.get("tokens") or data.get("items") or []
+    elif isinstance(data, list):
+        tokens = data
+    out = []
+    for t in tokens:
+        if not isinstance(t, dict):
+            continue
+        mint = str(t.get("address") or "")
+        if len(mint) < 32:
+            continue
+        out.append({
+            "mint": mint,
+            "symbol": str(t.get("symbol") or "TOKEN").replace("$", "")[:16],
+            "liquidity": _v127_num(t.get("liquidity")),
+            "volume": _v127_num(t.get("volume24hUSD") or t.get("volume24h") or t.get("volume")),
+            "source": "birdeye",
+        })
+    return out
+
+
+def _v127_from_geckoterminal():
+    url = "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1"
+    _, payload = _v123_http_json(url, timeout=15, headers={"accept": "application/json"})
+    pools = payload.get("data") if isinstance(payload, dict) else []
+    out = []
+    for pool in pools or []:
+        if not isinstance(pool, dict):
+            continue
+        attrs = pool.get("attributes") or {}
+        rel = ((pool.get("relationships") or {}).get("base_token") or {}).get("data") or {}
+        mint = str(rel.get("id") or "").split("_", 1)[-1]
+        if len(mint) < 32:
+            continue
+        name = str(attrs.get("name") or "TOKEN")
+        symbol = name.split("/")[0].strip().replace("$", "")[:16] or "TOKEN"
+        volume = attrs.get("volume_usd") or {}
+        out.append({
+            "mint": mint,
+            "symbol": symbol,
+            "liquidity": _v127_num(attrs.get("reserve_in_usd")),
+            "volume": _v127_num(volume.get("h24") if isinstance(volume, dict) else volume),
+            "source": "geckoterminal",
+        })
+    return out
+
+
+def _v127_from_dexscreener():
+    _, boosts = _v123_http_json("https://api.dexscreener.com/token-boosts/latest/v1", timeout=15)
+    if isinstance(boosts, dict):
+        boosts = boosts.get("boosts") or boosts.get("data") or []
+    out = []
+    for entry in boosts or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("chainId") or "").lower() != "solana":
+            continue
+        mint = str(entry.get("tokenAddress") or "")
+        if len(mint) < 32:
+            continue
+        # No liquidity/volume in boost feed; mark unknown so the
+        # filter below only uses it if nothing better exists.
+        out.append({"mint": mint, "symbol": "TOKEN", "liquidity": 0.0,
+                    "volume": 0.0, "source": "dexscreener"})
+    return out
+
+
+def _v123_scout_worker():
+    seen = set(_V123_STATE.get("seen_mints") or [])
+    merged = {}
+    errors = []
+    for name, fetch in (("birdeye", _v127_from_birdeye),
+                        ("geckoterminal", _v127_from_geckoterminal),
+                        ("dexscreener", _v127_from_dexscreener)):
+        try:
+            rows = fetch()
+            _v123_log("Scout source %s: %d tokens" % (name, len(rows)))
+            for row in rows:
+                old = merged.get(row["mint"])
+                if old is None or row["volume"] > old["volume"]:
+                    merged[row["mint"]] = row
+            if merged:
+                break
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            errors.append("%s:%s" % (name, code or type(exc).__name__))
+            continue
+    candidates = [
+        row for mint, row in merged.items()
+        if mint not in seen and mint not in _V127_EXCLUDE_MINTS
+    ]
+    scored = [c for c in candidates if c["liquidity"] >= 10000 and c["volume"] >= 10000]
+    scored.sort(key=lambda x: x["volume"], reverse=True)
+    added = 0
+    for cand in scored[:3]:
+        mint = cand["mint"]
+        _V123_STATE.setdefault("seen_mints", []).append(mint)
+        try:
+            _, data = _v123_http_json(_V123_BASE + "/omni?mint=" + _v123_parse.quote(mint), timeout=45)
+        except Exception as exc:
+            _v123_log("Scout omni failed for " + cand["symbol"] + ": " + type(exc).__name__)
+            continue
+        verdict = str(data.get("display_label") or data.get("verdict") or "UNKNOWN").upper()
+        risk = data.get("risk_score")
+        if risk is None:
+            risk = (data.get("decision") or {}).get("risk_score")
+        if verdict == "UNKNOWN" or risk is None:
+            continue
+        reason = _v123_reason(data)
+        link = _V123_BASE + "/home?mint=" + mint
+        draft = (
+            "Ran $%s through TVibe: %s, risk %s/100.\n"
+            "Main flag: %s.\n"
+            "Risk filter, not a buy signal. Check any Solana mint: %s"
+            % (cand["symbol"], verdict, risk, reason, link)
+        )
+        if _v123_add_queue({
+            "id": "reply:" + mint,
+            "type": "reply_draft",
+            "title": "$%s %s risk %s" % (cand["symbol"], verdict, risk),
+            "mint": mint, "symbol": cand["symbol"], "verdict": verdict, "risk": risk, "reason": reason,
+            "liquidity": cand["liquidity"], "volume": cand["volume"],
+            "draft": draft,
+            "instruction": "Find a hot $%s post on X, paste this reply, or DM it to someone asking safe or rug." % cand["symbol"],
+        }):
+            added += 1
+    if not merged:
+        _v123_worker(
+            "distribution", "waiting",
+            "All scout sources failed",
+            "Find hot Solana tokens, check them, prepare replies and DMs.",
+            "Sources failed: " + (", ".join(errors) or "none returned tokens"),
+            "Scout retries next run. Check BIRDEYE_API_KEY if birdeye keeps failing.",
+            error=", ".join(errors) or None,
+        )
+        return {"candidates": 0, "qualified": 0, "drafts": 0, "errors": errors}
+    _v123_worker(
+        "distribution", "working" if added else "waiting",
+        "%d new reply drafts ready" % added if added else "Scout found no qualified token",
+        "Find hot Solana tokens, check them, prepare replies and DMs.",
+        "Scanned %d trending mints, %d passed liquidity and volume filters, %d drafts queued." % (
+            len(candidates), len(scored), added),
+        "CEO approves drafts, then posts replies under hot token posts." if added else "Scout runs again in 6 hours.",
+    )
+    return {"candidates": len(candidates), "qualified": len(scored), "drafts": added, "errors": errors}
+
+
+_v127_orig_install = install
+
+
+def install(app, g=None):
+    result = _v127_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V127ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                if scope.get("type") == "http" and scope.get("method") == "GET" and path == "/v127-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION,
+                                         "feature": "scout-multi-source"})
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V127ASGI):
+            app.inner = _V127ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V127ASGI)
+            mode = "middleware"
+        print("[v127] scout multi-source installed mode=" + mode)
+    except Exception as exc:
+        print("[v127] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
