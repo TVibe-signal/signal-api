@@ -8029,3 +8029,212 @@ def install(app, g=None):
     except Exception as exc:
         print("[v136] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V137 APPEND PATCH - Market enrich for omni
+# Paste at END of outcome_v92.py, AFTER V136.
+#
+# Problem found live 2026-12-29: omni payload contains no
+# price at all (price_usd null, feature coverage price /
+# volume / market_cap / fdv / txns = 0 across 10 snapshots).
+# V136 caution-high price rule therefore never fired; CLANK
+# kept the V135 liquidity label via fallback.
+# Fix: outermost layer fetches DexScreener best pair (cache
+# 5 min, timeout 3s, only when price missing), enriches
+# price_usd / volume_24h / market_cap / fdv / buys_24h /
+# sells_24h / price_change_1h / price_change_24h / pair_count,
+# re-applies V136 rules with real price, and re-persists a
+# rich feature snapshot. Active check also reads phrases
+# ("dead pool", "no recent trades"), not only flag codes.
+# Routes: /v137-health
+# ============================================================
+import threading as _v137_threading
+import urllib.request as _v137_urllib_request
+import urllib.parse as _v137_urllib_parse
+
+VERSION = "V137"
+_V137_CACHE = {}
+_V137_LOCK = _v137_threading.Lock()
+
+
+def _v137_fetch_market(mint):
+    if not mint:
+        return None
+    now = time.time()
+    with _V137_LOCK:
+        entry = _V137_CACHE.get(mint)
+        if entry is not None and entry[0] > now:
+            return dict(entry[1]) if entry[1] else None
+    url = ("https://api.dexscreener.com/latest/dex/tokens/"
+           + _v137_urllib_parse.quote(str(mint)))
+    try:
+        req = _v137_urllib_request.Request(
+            url, headers={"User-Agent": "TVibe/1.0", "accept": "application/json"})
+        with _v137_urllib_request.urlopen(req, timeout=3) as resp:
+            payload = json.loads(resp.read().decode(errors="ignore"))
+    except Exception:
+        payload = None
+    pairs = payload.get("pairs") if isinstance(payload, dict) else None
+    out = None
+    if isinstance(pairs, list) and pairs:
+        best = None
+        best_liq = None
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                continue
+            liq = _v136_num((pair.get("liquidity") or {}).get("usd")) \
+                if isinstance(pair.get("liquidity"), dict) else None
+            if best is None or (liq or 0) > (best_liq or 0):
+                best = pair
+                best_liq = liq
+        if best is not None:
+            volume = best.get("volume") if isinstance(best.get("volume"), dict) else {}
+            txns = best.get("txns") if isinstance(best.get("txns"), dict) else {}
+            txns24 = txns.get("h24") if isinstance(txns.get("h24"), dict) else {}
+            change = best.get("priceChange") \
+                if isinstance(best.get("priceChange"), dict) else {}
+            out = {
+                "price_usd": _v136_num(best.get("priceUsd")),
+                "volume_24h": _v136_num(volume.get("h24")),
+                "market_cap": _v136_num(best.get("marketCap")),
+                "fdv": _v136_num(best.get("fdv")),
+                "buys_24h": _v136_num(txns24.get("buys")),
+                "sells_24h": _v136_num(txns24.get("sells")),
+                "price_change_1h": _v136_num(change.get("h1")),
+                "price_change_24h": _v136_num(change.get("h24")),
+                "pair_count": len(pairs),
+                "dex": best.get("dexId"),
+                "source": "dexscreener_v137",
+            }
+    with _V137_LOCK:
+        _V137_CACHE[mint] = (now + 300, dict(out) if out else None)
+        while len(_V137_CACHE) > 300:
+            _V137_CACHE.pop(next(iter(_V137_CACHE)), None)
+    return out
+
+
+def _v137_enrich(data):
+    if not isinstance(data, dict):
+        return data
+    if _v136_find_price(data) is not None:
+        return data
+    market = _v137_fetch_market(data.get("mint"))
+    if not market:
+        data["market_enrich"] = {"status": "unavailable", "source": "dexscreener_v137"}
+        return data
+    for key, value in market.items():
+        if value is not None and data.get(key) is None:
+            data[key] = value
+    data["market_enrich"] = {"status": "ok", "source": "dexscreener_v137",
+                             "dex": market.get("dex")}
+    return data
+
+
+def _v137_active(data):
+    texts = []
+    for key in ("flags", "cautions", "blockers"):
+        vals = data.get(key)
+        if isinstance(vals, list):
+            texts.extend(str(x).lower() for x in vals)
+    joined = " | ".join(texts)
+    return not any(p in joined for p in
+                   ("dead_pool", "dead pool", "no_recent_trades",
+                    "no recent trades"))
+
+
+def _v137_apply(data):
+    if not isinstance(data, dict):
+        return data
+    enriched = _v137_enrich(data)
+    # Re-run V136 with real price. Its active check reads flag
+    # codes only, so pre-mark phrase-level dead pools.
+    if not _v137_active(enriched):
+        flags = enriched.get("flags")
+        if isinstance(flags, list) and "dead_pool" not in flags:
+            enriched["flags"] = flags + ["dead_pool"]
+    result = _v136_apply(enriched)
+    # Persist a rich snapshot: inner V133 snapshot was taken
+    # before enrichment, so clear dedupe and store again.
+    try:
+        mint = result.get("mint")
+        if mint and result.get("market_enrich", {}).get("status") == "ok":
+            _V133_SEEN.pop(mint, None)
+            _v133_persist_snapshot(result)
+    except Exception:
+        pass
+    return result
+
+
+_v137_orig_install = install
+
+
+def install(app, g=None):
+    result = _v137_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import json as _v137_json
+
+        class _V137ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v137-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION,
+                                         "feature": "market-enrich"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    import asyncio as _asyncio
+                    data = _v137_json.loads(body.decode(errors="ignore"))
+                    if isinstance(data, dict):
+                        data = await _asyncio.to_thread(_v137_apply, data)
+                        new_body = _v137_json.dumps(data).encode()
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in (start.get("headers", []) if start else [])
+                    if k.lower() not in (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V137ASGI):
+            app.inner = _V137ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V137ASGI)
+            mode = "middleware"
+        print("[v137] market enrich installed mode=" + mode)
+    except Exception as exc:
+        print("[v137] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
