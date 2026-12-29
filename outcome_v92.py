@@ -8449,3 +8449,239 @@ def install(app, g=None):
         print("[v139] install failed: " + type(exc).__name__
               + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V140 APPEND PATCH - Omni consistency + Gecko price
+# Paste at END of outcome_v92.py, AFTER V139.
+#
+# Found live 2026-12-29 22:32 on CLANK, right after the
+# V139 redirect landed on /home:
+# - Header risk 23/100, summary line risk 21/100. One card,
+#   two scores. plain_english was generated before the final
+#   risk_score settled and never re-synced.
+# - DexScreener rate-limited, core fell back to GeckoTerminal,
+#   V137 enrich also calls DexScreener and got nothing, so
+#   price stayed missing and evidence fell back from
+#   caution_high_v136 (70.3%, price rule) to
+#   caution_high_v135 (64.2%, liquidity rule).
+# Fix, outermost omni layer, no scoring change:
+# 1) Price still missing -> fetch GeckoTerminal token endpoint
+#    (cache 5m, timeout 3s), fill price_usd / volume_24h /
+#    market_cap / fdv only where missing. Liquidity is NOT
+#    overwritten: total_reserve_in_usd can double-count pools.
+# 2) Re-apply V137/V136 so the strongest measured label rule
+#    fires with the real price, and the rich snapshot persists.
+# 3) Sync plain_english / summary risk + liquidity + label to
+#    the final fields, and decision.risk_score to top-level.
+# Routes: /v140-health
+# ============================================================
+import json as _v140_json
+import re as _v140_re
+import threading as _v140_threading
+import time as _v140_time
+import urllib.parse as _v140_parse
+import urllib.request as _v140_request
+
+VERSION = "V140"
+_V140_CACHE = {}
+_V140_LOCK = _v140_threading.Lock()
+
+
+def _v140_fetch_gecko(mint):
+    if not mint:
+        return None
+    now = _v140_time.time()
+    with _V140_LOCK:
+        entry = _V140_CACHE.get(mint)
+        if entry is not None and entry[0] > now:
+            return dict(entry[1]) if entry[1] else None
+    url = ("https://api.geckoterminal.com/api/v2/networks/solana/tokens/"
+           + _v140_parse.quote(str(mint)))
+    payload = None
+    try:
+        req = _v140_request.Request(
+            url, headers={"User-Agent": "TVibe/1.0",
+                          "accept": "application/json"})
+        with _v140_request.urlopen(req, timeout=3) as resp:
+            payload = _v140_json.loads(resp.read().decode(errors="ignore"))
+    except Exception:
+        payload = None
+    out = None
+    attrs = None
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        attrs = payload["data"].get("attributes")
+    if isinstance(attrs, dict):
+        volume = attrs.get("volume_usd") \
+            if isinstance(attrs.get("volume_usd"), dict) else {}
+        out = {
+            "price_usd": _v136_num(attrs.get("price_usd")),
+            "volume_24h": _v136_num(volume.get("h24")),
+            "market_cap": _v136_num(attrs.get("market_cap_usd")),
+            "fdv": _v136_num(attrs.get("fdv_usd")),
+            "source": "geckoterminal_v140",
+        }
+        if out["price_usd"] is None:
+            out = None
+    with _V140_LOCK:
+        ttl = 300 if out else 60
+        _V140_CACHE[mint] = (now + ttl, dict(out) if out else None)
+        while len(_V140_CACHE) > 300:
+            _V140_CACHE.pop(next(iter(_V140_CACHE)), None)
+    return out
+
+
+def _v140_sync_text(data):
+    risk = _v136_num(data.get("risk_score"))
+    liq = _v136_num(data.get("liquidity_usd"))
+    label = str(data.get("display_label")
+                or data.get("canonical_verdict")
+                or data.get("verdict") or "").upper()
+    changed = False
+    for key in ("plain_english", "summary"):
+        text = data.get(key)
+        if not isinstance(text, str) or not text:
+            continue
+        new = text
+        if risk is not None:
+            new = _v140_re.sub(
+                r"risk\s+\d+(?:\.\d+)?/100",
+                "risk " + str(int(round(risk))) + "/100",
+                new, flags=_v140_re.IGNORECASE)
+        if liq is not None:
+            new = _v140_re.sub(
+                r"Liquidity\s+\$[\d,]+(?:\.\d+)?",
+                "Liquidity $" + format(int(round(liq)), ","),
+                new, count=1)
+        if label:
+            new = _v140_re.sub(
+                r"^([^:]{1,40}:)\s*(?:CAUTION-HIGH|CAUTION|AVOID|OK|"
+                r"UNVERIFIED|UNKNOWN)\b",
+                r"\1 " + label, new, count=1)
+        if new != text:
+            data[key] = new
+            changed = True
+    decision = data.get("decision")
+    if isinstance(decision, dict) and risk is not None \
+            and _v136_num(decision.get("risk_score")) != risk:
+        decision["risk_score"] = data.get("risk_score")
+        changed = True
+    return changed
+
+
+def _v140_apply(data):
+    if not isinstance(data, dict):
+        return data
+    price_source = None
+    label_before = (data.get("label_applied") or {}).get("rule") \
+        if isinstance(data.get("label_applied"), dict) else None
+    if _v136_find_price(data) is None:
+        market = _v140_fetch_gecko(data.get("mint"))
+        if market:
+            for key, value in market.items():
+                if value is not None and data.get(key) is None:
+                    data[key] = value
+            data["market_enrich"] = {
+                "status": "ok", "source": "geckoterminal_v140"}
+            price_source = "geckoterminal_v140"
+    # Re-run the V137/V136 chain with whatever price we now
+    # have. With price present its DexScreener fetch is
+    # skipped; the label rule and rich snapshot still run.
+    try:
+        data = _v137_apply(data)
+    except Exception:
+        pass
+    label_after = (data.get("label_applied") or {}).get("rule") \
+        if isinstance(data.get("label_applied"), dict) else None
+    if price_source is None and _v136_find_price(data) is not None:
+        price_source = "payload"
+    synced = _v140_sync_text(data)
+    data["consistency_v140"] = {
+        "risk_synced": synced,
+        "price_source": price_source,
+        "label_rule_before": label_before,
+        "label_rule_after": label_after,
+    }
+    return data
+
+
+_v140_orig_install = install
+
+
+def install(app, g=None):
+    result = _v140_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V140ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v140-health":
+                    resp = JSONResponse(
+                        {"ok": True, "version": VERSION,
+                         "feature": "omni-consistency+gecko-price"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" \
+                        or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    import asyncio as _asyncio
+                    data = _v140_json.loads(body.decode(errors="ignore"))
+                    if isinstance(data, dict):
+                        data = await _asyncio.to_thread(_v140_apply, data)
+                        new_body = _v140_json.dumps(data).encode()
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in
+                    (start.get("headers", []) if start else [])
+                    if k.lower() not in
+                    (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append(
+                    (b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start",
+                            "status": status, "headers": headers})
+                await send({"type": "http.response.body",
+                            "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") \
+            if hasattr(app, "__dict__") else None
+        if outer_inner is not None \
+                and not isinstance(outer_inner, _V140ASGI):
+            app.inner = _V140ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V140ASGI)
+            mode = "middleware"
+        print("[v140] consistency installed mode=" + mode)
+    except Exception as exc:
+        print("[v140] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
