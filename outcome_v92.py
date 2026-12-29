@@ -5425,8 +5425,314 @@ def _v123_chief_worker():
     elif pending:
         priority = "Approve and ship %d queued item(s). Drafts do not earn, posted replies do." % len(pending)
     elif int(metrics.get("landing_today") or 0) == 0:
-        priority = "No landin
-        # ============================================================
+        priority = "No landing today. Distribution sprint: replies and DMs, nothing else."
+    else:
+        priority = "Traffic is moving. Convert with DM SETUP."
+    _v123_worker(
+        "chief", "working",
+        priority[:110],
+        "Read every desk, set one priority, report to CEO.",
+        "Landing today %s, checks today %s, pending approvals %d. Priority: %s" % (
+            metrics.get("landing_today"), metrics.get("checks_today"), len(pending), priority),
+        priority,
+    )
+    return {"priority": priority, "pending": len(pending)}
+
+
+def _v123_telegram(text):
+    token = (_v123_os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (_v123_os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return False
+    try:
+        _v123_http_json(
+            "https://api.telegram.org/bot" + token + "/sendMessage",
+            timeout=15,
+            data={"chat_id": chat_id, "text": str(text)[:3500]},
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _v123_run_all(reason="manual", scout=True):
+    if not _V123_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "already_running"}
+    try:
+        _v123_load_state()
+        before_pending = len([q for q in _V123_STATE.get("queue", []) if q.get("status") == "pending_approval"])
+        results = {}
+        steps = [("data", _v123_data_worker), ("qa", _v123_qa_worker)]
+        if scout:
+            steps.append(("scout", _v123_scout_worker))
+        steps += [("content", _v123_content_worker),
+                  ("partnership", _v123_partnership_worker),
+                  ("revenue", _v123_revenue_worker),
+                  ("chief", _v123_chief_worker)]
+        for name, fn in steps:
+            try:
+                results[name] = fn()
+            except Exception as exc:
+                results[name] = {"error": type(exc).__name__ + ": " + str(exc)[:160]}
+                _v123_log(name + " failed: " + results[name]["error"])
+        _v123_log("Office run (" + reason + ") finished")
+        _v123_save_state()
+        after_pending = len([q for q in _V123_STATE.get("queue", []) if q.get("status") == "pending_approval"])
+        if after_pending > before_pending or reason == "manual":
+            chief = _V123_STATE["workers"].get("chief") or {}
+            _v123_telegram(
+                "TVibe Office report\n" + str(chief.get("output") or "")
+                + "\nPending approvals: " + str(after_pending)
+                + "\nOpen: " + _V123_BASE + "/office"
+            )
+        return {"ok": True, "version": VERSION, "reason": reason, "results": results,
+                "pending": after_pending, "state": _V123_STATE}
+    finally:
+        _V123_LOCK.release()
+
+
+def _v123_scheduler():
+    time.sleep(20)
+    last_scout = 0
+    while True:
+        try:
+            scout_due = time.time() - last_scout >= 6 * 3600
+            _v123_run_all(reason="scheduler", scout=scout_due)
+            if scout_due:
+                last_scout = time.time()
+        except Exception as exc:
+            print("[v123] scheduler failed: " + type(exc).__name__)
+        time.sleep(1800)
+
+
+# ---------------- X posting (only with env keys + X_AUTO_POST=1) ----------------
+
+def _v123_x_post(text):
+    consumer_key = (_v123_os.environ.get("X_API_KEY") or "").strip()
+    consumer_secret = (_v123_os.environ.get("X_API_SECRET") or "").strip()
+    token = (_v123_os.environ.get("X_ACCESS_TOKEN") or "").strip()
+    token_secret = (_v123_os.environ.get("X_ACCESS_TOKEN_SECRET") or "").strip()
+    if (_v123_os.environ.get("X_AUTO_POST") or "") != "1":
+        return {"posted": False, "reason": "X_AUTO_POST_not_enabled"}
+    if not all([consumer_key, consumer_secret, token, token_secret]):
+        return {"posted": False, "reason": "missing_x_env_keys"}
+    url = "https://api.twitter.com/2/tweets"
+    oauth = {
+        "oauth_consumer_key": consumer_key,
+        "oauth_nonce": _v123_uuid.uuid4().hex,
+        "oauth_signature_method": "HMAC-SHA1",
+        "oauth_timestamp": str(_v123_now()),
+        "oauth_token": token,
+        "oauth_version": "1.0",
+    }
+    param_string = "&".join(
+        "%s=%s" % (_v123_parse.quote(k, safe=""), _v123_parse.quote(v, safe=""))
+        for k, v in sorted(oauth.items())
+    )
+    base_string = "&".join(["POST", _v123_parse.quote(url, safe=""), _v123_parse.quote(param_string, safe="")])
+    signing_key = _v123_parse.quote(consumer_secret, safe="") + "&" + _v123_parse.quote(token_secret, safe="")
+    signature = _v123_base64.b64encode(
+        _v123_hmac.new(signing_key.encode(), base_string.encode(), _v123_hashlib.sha1).digest()
+    ).decode()
+    oauth["oauth_signature"] = signature
+    auth = "OAuth " + ", ".join(
+        '%s="%s"' % (k, _v123_parse.quote(v, safe="")) for k, v in sorted(oauth.items())
+    )
+    try:
+        status, payload = _v123_http_json(url, timeout=20, data={"text": str(text)[:280]},
+                                          headers={"Authorization": auth})
+        return {"posted": status in (200, 201), "status": status, "payload": payload}
+    except Exception as exc:
+        return {"posted": False, "reason": type(exc).__name__ + ": " + str(exc)[:160]}
+
+
+def _v123_decide(item_id, decision):
+    _v123_load_state()
+    for item in _V123_STATE.get("queue", []):
+        if item.get("id") == item_id:
+            item["status"] = decision
+            item["decided_at"] = _v123_now()
+            result = {"ok": True, "id": item_id, "status": decision}
+            if decision == "approved" and item.get("type") == "post_draft":
+                x_result = _v123_x_post(item.get("draft") or "")
+                item["x_result"] = x_result
+                if x_result.get("posted"):
+                    item["status"] = "posted"
+                result["x"] = x_result
+            _v123_log("CEO " + decision + ": " + str(item.get("title") or item_id))
+            _v123_save_state()
+            return result
+    return {"ok": False, "error": "item_not_found"}
+
+
+# ---------------- Office UI ----------------
+
+_V123_OFFICE_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TVibe Office</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#94a3b8;font-size:13px;margin-bottom:12px}
+.strip{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.chip{background:#1e293b;border:1px solid #334155;border-radius:999px;padding:6px 12px;font-size:13px}
+.floor{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.room{background:#111c33;border:2px solid #334155;border-radius:14px;padding:12px;cursor:pointer;position:relative}
+.room:hover{border-color:#38bdf8}.room.active{border-color:#facc15}
+.room h3{margin:0 0 2px;font-size:14px}.role{color:#94a3b8;font-size:12px;margin-bottom:10px}
+.desk{background:#1e293b;border-radius:10px;padding:10px;text-align:center}
+.avatar{width:44px;height:44px;border-radius:50%;background:#0369a1;display:flex;align-items:center;justify-content:center;font-weight:700;margin:0 auto 6px}
+.monitor{background:#020617;border:1px solid #475569;border-radius:6px;font-size:11px;padding:6px;color:#7dd3fc;min-height:30px}
+.dot{position:absolute;top:12px;right:12px;width:10px;height:10px;border-radius:50%}
+.working{background:#22c55e}.waiting{background:#facc15}.blocked{background:#ef4444}
+.panel{background:#111c33;border:1px solid #334155;border-radius:14px;padding:16px;margin-top:14px}
+.panel h2{margin:0 0 8px;font-size:18px}.label{color:#94a3b8;font-size:12px;text-transform:uppercase;letter-spacing:.06em;margin-top:10px}
+button{background:#0284c7;color:white;border:0;border-radius:999px;padding:8px 14px;font-weight:600;cursor:pointer;margin:8px 6px 0 0}
+button.ghost{background:#334155}button.danger{background:#991b1b}
+textarea{width:100%;box-sizing:border-box;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:10px;padding:10px;min-height:92px;margin-top:8px}
+a{color:#7dd3fc}.small{color:#94a3b8;font-size:12px}
+</style></head><body>
+<h1>TVibe Office</h1>
+<div class="sub">Workers run on the server. You approve what goes public.</div>
+<div class="strip" id="strip"><span class="chip">Loading live state...</span></div>
+<div class="floor" id="floor"></div>
+<div class="panel" id="panel">Loading...</div>
+<div class="panel"><h2>Approval queue</h2><div id="queue">Loading...</div></div>
+<div class="panel"><h2>Office log</h2><div id="log" class="small"></div></div>
+<script>
+var STATE=null,ORDER=["chief","distribution","content","data","qa","partnership","revenue"];
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+function key(){var k=localStorage.getItem("tvibe_ceo_key")||"";if(!k){k=prompt("CEO key (same as cron key)")||"";localStorage.setItem("tvibe_ceo_key",k);}return k;}
+function ago(ts){if(!ts)return "never";var s=Math.max(0,Math.floor(Date.now()/1000-ts));if(s<60)return s+"s ago";if(s<3600)return Math.floor(s/60)+"m ago";return Math.floor(s/3600)+"h ago";}
+function show(id){
+  var w=STATE.workers[id];if(!w)return;
+  document.querySelectorAll(".room").forEach(function(r){r.classList.toggle("active",r.dataset.id===id);});
+  document.getElementById("panel").innerHTML="<h2>"+esc(w.room)+"</h2><div>"+esc(w.role)+" | "+esc(w.status)+" | last run "+ago(w.last_run)+" | runs "+(w.runs||0)+"</div>"+
+  "<div class='label'>Task</div><div>"+esc(w.task)+"</div>"+
+  "<div class='label'>Latest output</div><div>"+esc(w.output)+"</div>"+
+  "<div class='label'>Next</div><div>"+esc(w.next)+"</div>"+
+  (w.last_error?"<div class='label'>Error</div><div>"+esc(w.last_error)+"</div>":"");
+}
+function decide(id,decision){
+  fetch("/office/"+decision+"?id="+encodeURIComponent(id)+"&key="+encodeURIComponent(key()),{method:"POST"})
+  .then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){alert("Failed: "+(d.error||"unknown"));localStorage.removeItem("tvibe_ceo_key");}
+    load();
+  });
+}
+function copyDraft(i,btn){var t=document.getElementById("draft"+i);t.select();if(navigator.clipboard)navigator.clipboard.writeText(t.value);btn.textContent="Copied";}
+function runNow(){
+  document.getElementById("queue").innerHTML="Workers running, scout can take a minute...";
+  fetch("/office/run?key="+encodeURIComponent(key())).then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){alert("Run failed: "+(d.error||"unknown"));}
+    load();
+  });
+}
+function render(){
+  var m=STATE.metrics||{},cfg=STATE.config||{};
+  var pending=(STATE.queue||[]).filter(function(q){return q.status==="pending_approval";}).length;
+  document.getElementById("strip").innerHTML=
+    "<span class='chip'>Landing today "+(m.landing_today||0)+"</span>"+
+    "<span class='chip'>Checks today "+(m.checks_today||0)+"</span>"+
+    "<span class='chip'>Resolved "+(m.resolved||0)+"</span>"+
+    "<span class='chip'>Pending approvals "+pending+"</span>"+
+    "<span class='chip'>Telegram "+(cfg.telegram?"on":"off, set env")+"</span>"+
+    "<span class='chip'>X auto-post "+(cfg.x_auto_post?"on":"off")+"</span>"+
+    "<span class='chip'>Updated "+ago(STATE.updated_at)+"</span>"+
+    "<button onclick='runNow()'>Run workers now</button>";
+  document.getElementById("floor").innerHTML=ORDER.map(function(id){
+    var w=STATE.workers[id];if(!w)return "";
+    return "<div class='room' data-id='"+id+"' onclick=\\"show('"+id+"')\\"><span class='dot "+esc(w.status)+"'></span><h3>"+esc(w.room)+"</h3><div class='role'>"+esc(w.role)+"</div>"+
+    "<div class='desk'><div class='avatar'>"+esc(w.initials)+"</div><div class='monitor'>"+esc(w.screen)+"</div></div></div>";
+  }).join("");
+  var q=STATE.queue||[];
+  document.getElementById("queue").innerHTML=q.length?q.map(function(item,i){
+    return "<div style='border-top:1px solid #334155;padding:12px 0'><b>"+esc(item.title)+"</b> <span class='small'>"+esc(item.type)+" | "+esc(item.status)+" | "+ago(item.created_at)+"</span>"+
+    "<div class='small'>"+esc(item.instruction||"")+"</div>"+
+    "<textarea id='draft"+i+"'>"+esc(item.draft||"")+"</textarea><br>"+
+    "<button class='ghost' onclick='copyDraft("+i+",this)'>Copy</button>"+
+    (item.status==="pending_approval"?"<button onclick=\\"decide('"+esc(item.id)+"','approve')\\">Approve</button><button class='danger' onclick=\\"decide('"+esc(item.id)+"','reject')\\">Reject</button>":"")+
+    "</div>";
+  }).join(""):"Queue empty. Run workers now.";
+  document.getElementById("log").innerHTML=(STATE.log||[]).slice(0,20).map(function(l){
+    return "<div>"+ago(l.at)+" - "+esc(l.text)+"</div>";
+  }).join("");
+  show("chief");
+}
+function load(){fetch("/office/state").then(function(r){return r.json();}).then(function(d){STATE=d.state||d;render();});}
+load();setInterval(load,60000);
+</script></body></html>"""
+
+_v123_orig_install = install
+
+
+def install(app, g=None):
+    result = _v123_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V123ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" and path == "/v123-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION, "feature": "real-office-workers",
+                                         "scheduler": _V123_STARTED["on"]})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office":
+                    resp = HTMLResponse(_V123_OFFICE_HTML)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office/state":
+                    import asyncio as _asyncio
+                    state = await _asyncio.get_event_loop().run_in_executor(None, _v123_load_state)
+                    resp = JSONResponse({"ok": True, "version": VERSION, "state": state})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and path in ("/office/run", "/office/approve", "/office/reject"):
+                    if not _v111_key_ok(scope):
+                        resp = JSONResponse({"ok": False, "error": "bad_key"}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+                    import asyncio as _asyncio
+                    if path == "/office/run":
+                        report = await _asyncio.get_event_loop().run_in_executor(
+                            None, lambda: _v123_run_all(reason="manual", scout=True))
+                        report = dict(report)
+                        report.pop("state", None)
+                        resp = JSONResponse(report)
+                    else:
+                        qs = (scope.get("query_string") or b"").decode(errors="ignore")
+                        item_id = (_v123_parse.parse_qs(qs).get("id") or [""])[0]
+                        decision = "approved" if path.endswith("approve") else "rejected"
+                        report = await _asyncio.get_event_loop().run_in_executor(
+                            None, lambda: _v123_decide(item_id, decision))
+                        resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V123ASGI):
+            app.inner = _V123ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V123ASGI)
+            mode = "middleware"
+        if not _V123_STARTED["on"]:
+            _V123_STARTED["on"] = True
+            _v123_threading.Thread(target=_v123_scheduler, daemon=True).start()
+        print("[v123] real office workers installed mode=" + mode)
+    except Exception as exc:
+        print("[v123] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
+    # ============================================================
 # TVibe V124 APPEND PATCH - X OAuth 2.0 posting
 # Paste at the END of outcome_v92.py, AFTER the V123 patch.
 # New X apps cannot use OAuth 1.0a. This replaces the V123
