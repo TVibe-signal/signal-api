@@ -6000,3 +6000,96 @@ def install(app, g=None):
     except Exception as exc:
         print("[v124] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V125 APPEND PATCH - Office X status + Connect button
+# Paste at the END of outcome_v92.py, AFTER the V124 patch.
+# Fixes:
+# 1. Office chip said "X auto-post off" because V123 checked
+#    old OAuth 1.0a env names. Now it reads OAuth 2.0 env and
+#    the stored X connection.
+# 2. Adds a Connect X button in /office. It asks for the CEO
+#    key once, remembers it in the browser, and opens the
+#    OAuth flow. No manual URL building.
+# Routes: /office (updated HTML), /v125-health
+# ============================================================
+import os as _v125_os
+
+VERSION = "V125"
+
+_v125_orig_load_state = _v123_load_state
+
+
+def _v123_load_state():
+    state = _v125_orig_load_state()
+    try:
+        client_id, client_secret = _v124_client()
+        tokens = _v124_load_tokens() or {}
+        connected = bool(tokens.get("access_token"))
+        config = state.setdefault("config", {})
+        config["x_client_set"] = bool(client_id and client_secret)
+        config["x_connected"] = connected
+        config["x_auto_post"] = (
+            (_v125_os.environ.get("X_AUTO_POST") or "") == "1"
+            and bool(client_id and client_secret)
+            and connected
+        )
+    except Exception as exc:
+        print("[v125] x config failed: " + type(exc).__name__)
+    return state
+
+
+_V125_OFFICE_HTML = _V123_OFFICE_HTML.replace(
+    "function runNow(){",
+    "function connectX(){location.href=\"/x/connect?key=\"+encodeURIComponent(key());}\n"
+    "function runNow(){",
+    1,
+).replace(
+    '"<span class=\'chip\'>X auto-post "+(cfg.x_auto_post?"on":"off")+"</span>"+',
+    '"<span class=\'chip\'>"+(cfg.x_connected?"X connected":(cfg.x_client_set?"X ready, not connected":"X env missing"))+"</span>"+',
+    1,
+).replace(
+    '"<button onclick=\'runNow()\'>Run workers now</button>";',
+    '"<button onclick=\'runNow()\'>Run workers now</button>"+'
+    '(cfg.x_connected?"":"<button onclick=\'connectX()\'>Connect X</button>");',
+    1,
+)
+
+_v125_orig_install = install
+
+
+def install(app, g=None):
+    result = _v125_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V125ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" and path == "/v125-health":
+                    resp = JSONResponse({"ok": True, "version": VERSION,
+                                         "feature": "office-x-connect"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" and path == "/office":
+                    resp = HTMLResponse(_V125_OFFICE_HTML)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V125ASGI):
+            app.inner = _V125ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V125ASGI)
+            mode = "middleware"
+        print("[v125] office x connect installed mode=" + mode)
+    except Exception as exc:
+        print("[v125] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
