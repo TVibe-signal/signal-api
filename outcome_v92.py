@@ -6711,3 +6711,780 @@ def install(app, g=None):
     except Exception as exc:
         print("[v129] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V133 APPEND PATCH - Filter strength: caution-mid deep
+# Paste at END of outcome_v92.py, AFTER V129.
+# Skip V130/V131/V132 (distribution channels, abandoned).
+#
+# Evidence (V115/V116, post-era n=1756):
+#   OK 24.6% bad | CAUTION-LOW 19.6% | CAUTION-MID 54.2%
+#   (n=1014, 58% of rows) | AVOID 71.6% | AVOID-HYPE 86.1%
+# The middle carries almost no information. Two fixes:
+# 1) /caution-mid-deep: split CAUTION-MID by risk, liquidity,
+#    flags, flag count, price; rank candidate splits by
+#    information gain; walk-forward check the best split.
+#    /filter-strength: verdict table + risk-score AUC overall
+#    and inside CAUTION-MID (does the score rank the middle?).
+# 2) Feature snapshot logging on every /omni response: age,
+#    volume, holders, concentration, authorities, LP, rugcheck,
+#    txns, price changes, mcap. Ledger only stored flags/liq/
+#    price/risk, so the loop could never learn from the rest.
+#    Stored in Upstash list features:v133 (cap 20000, dedupe
+#    per mint 10 min). /feature-log/status shows coverage.
+# Scoring and verdicts unchanged. V134 ships a rule only if
+# the deep split shows separation that survives walk-forward.
+# Routes: /v133-health /filter-strength /caution-mid-deep
+#         /feature-log/status
+# ============================================================
+import math as _v133_math
+import threading as _v133_threading
+import time as _v133_time
+
+VERSION = "V133"
+_V133_ERA_CUT = "2026-12-05"
+_V133_FEATURE_KEY = "features:v133"
+_V133_SEEN = {}
+
+
+# ---------------- shared row helpers ----------------
+
+def _v133_rows(entries):
+    rows = _v101_resolved(entries)
+    rows = [e for e in rows if (_v100_day(e) or "") >= _V133_ERA_CUT]
+    rows = [e for e in rows if not _v113_is_suspect(e)]
+    return rows
+
+
+def _v133_flags(e):
+    flags = e.get("flags")
+    return [f for f in flags if isinstance(f, str)] if isinstance(flags, list) else []
+
+
+def _v133_segment(e):
+    verdict = str(e.get("verdict") or "").lower()
+    if verdict != "caution":
+        return verdict or "unknown"
+    if any(f in _V116_STRONG_HYPE for f in _v133_flags(e)):
+        return "avoid-hype"
+    risk = _v100_score(e)
+    liq = _v100_num(e.get("liquidity_usd")) or 0
+    if (risk is not None and risk <= 3) or liq > 100000:
+        return "caution-low"
+    return "caution-mid"
+
+
+def _v133_rate(rows):
+    n = len(rows)
+    bad = sum(1 for e in rows if _v100_is_bad(e))
+    return {"n": n, "bad": bad,
+            "bad_rate": round(bad / n, 4) if n else None}
+
+
+def _v133_auc(rows):
+    """Rank AUC of risk_score vs bad outcome. 0.5 = no ranking."""
+    scored = []
+    for e in rows:
+        score = _v100_score(e)
+        if score is not None:
+            scored.append((score, 1 if _v100_is_bad(e) else 0))
+    pos = sum(y for _, y in scored)
+    neg = len(scored) - pos
+    if pos == 0 or neg == 0:
+        return None
+    scored.sort(key=lambda x: x[0])
+    rank_sum_pos = 0.0
+    i = 0
+    while i < len(scored):
+        j = i
+        while j < len(scored) and scored[j][0] == scored[i][0]:
+            j += 1
+        avg_rank = (i + 1 + j) / 2.0
+        rank_sum_pos += avg_rank * sum(y for _, y in scored[i:j])
+        i = j
+    auc = (rank_sum_pos - pos * (pos + 1) / 2.0) / (pos * neg)
+    return round(auc, 4)
+
+
+def _v133_entropy(rows):
+    n = len(rows)
+    if not n:
+        return 0.0
+    p = sum(1 for e in rows if _v100_is_bad(e)) / n
+    if p in (0.0, 1.0):
+        return 0.0
+    return -(p * _v133_math.log2(p) + (1 - p) * _v133_math.log2(1 - p))
+
+
+def _v133_split_gain(rows, left, right):
+    n = len(rows)
+    if not n or not left or not right:
+        return 0.0
+    return round(
+        _v133_entropy(rows)
+        - (len(left) / n) * _v133_entropy(left)
+        - (len(right) / n) * _v133_entropy(right),
+        5,
+    )
+
+
+# ---------------- filter strength report ----------------
+
+def _v133_filter_strength(entries):
+    rows = _v133_rows(entries)
+    segments = {}
+    for name in ("ok", "caution-low", "caution-mid", "avoid", "avoid-hype"):
+        segments[name] = _v133_rate([e for e in rows if _v133_segment(e) == name])
+    mid = [e for e in rows if _v133_segment(e) == "caution-mid"]
+    base = _v133_rate(rows)
+    mid_share = round(len(mid) / len(rows), 4) if rows else None
+    return {
+        "version": VERSION,
+        "era_cut": _V133_ERA_CUT,
+        "resolved_clean": len(rows),
+        "base": base,
+        "segments": segments,
+        "caution_mid_share": mid_share,
+        "risk_score_auc_overall": _v133_auc(rows),
+        "risk_score_auc_caution_mid": _v133_auc(mid),
+        "reading": (
+            "AUC 0.5 means the score does not rank outcomes at all; "
+            "0.7+ is a working ranker. Caution-mid share is the slice "
+            "of checks where the verdict says almost nothing. "
+            "Strength work = shrink that share with splits that "
+            "separate bad rates and survive walk-forward."
+        ),
+    }
+
+
+# ---------------- caution-mid deep split ----------------
+
+def _v133_band_table(rows, key_fn):
+    table = {}
+    for e in rows:
+        table.setdefault(str(key_fn(e)), []).append(e)
+    return {k: _v133_rate(v) for k, v in sorted(table.items())}
+
+
+def _v133_risk_band(e):
+    s = _v100_score(e)
+    if s is None:
+        return "unknown"
+    if s <= 3:
+        return "0_3"
+    if s <= 10:
+        return "4_10"
+    if s <= 20:
+        return "11_20"
+    if s <= 35:
+        return "21_35"
+    if s <= 50:
+        return "36_50"
+    return "51_plus"
+
+
+def _v133_candidate_splits(mid):
+    candidates = []
+
+    def add(name, left):
+        left_ids = {id(e) for e in left}
+        right = [e for e in mid if id(e) not in left_ids]
+        if len(left) >= 80 and len(right) >= 80:
+            candidates.append({
+                "split": name,
+                "left": _v133_rate(left),
+                "right": _v133_rate(right),
+                "info_gain": _v133_split_gain(mid, left, right),
+            })
+
+    for t in (5, 10, 15, 20, 25, 30, 40):
+        add("risk<=%d" % t,
+            [e for e in mid if (_v100_score(e) or 999) <= t])
+    for t in (5000, 10000, 15000, 25000, 50000, 75000):
+        add("liquidity>=%d" % t,
+            [e for e in mid if (_v100_num(e.get("liquidity_usd")) or 0) >= t])
+    for k in (1, 2, 3, 4):
+        add("flag_count>=%d" % k,
+            [e for e in mid if len(_v133_flags(e)) >= k])
+    flag_counts = {}
+    for e in mid:
+        for f in set(_v133_flags(e)):
+            flag_counts[f] = flag_counts.get(f, 0) + 1
+    for flag, count in sorted(flag_counts.items()):
+        if count >= 80:
+            add("has_flag:" + flag,
+                [e for e in mid if flag in _v133_flags(e)])
+    candidates.sort(key=lambda c: c["info_gain"], reverse=True)
+    return candidates
+
+
+def _v133_walk_forward(mid, split_name):
+    """Re-apply the winning split on first/second time halves."""
+    def apply(rows):
+        if split_name.startswith("risk<="):
+            t = float(split_name.split("=")[1])
+            left = [e for e in rows if (_v100_score(e) or 999) <= t]
+        elif split_name.startswith("liquidity>="):
+            t = float(split_name.split("=")[1])
+            left = [e for e in rows if (_v100_num(e.get("liquidity_usd")) or 0) >= t]
+        elif split_name.startswith("flag_count>="):
+            k = int(split_name.split("=")[1])
+            left = [e for e in rows if len(_v133_flags(e)) >= k]
+        elif split_name.startswith("has_flag:"):
+            flag = split_name.split(":", 1)[1]
+            left = [e for e in rows if flag in _v133_flags(e)]
+        else:
+            return None
+        left_ids = {id(e) for e in left}
+        right = [e for e in rows if id(e) not in left_ids]
+        return {"left": _v133_rate(left), "right": _v133_rate(right)}
+
+    dated = sorted(mid, key=lambda e: _v100_num(e.get("ts")) or 0)
+    half = len(dated) // 2
+    return {
+        "split": split_name,
+        "first_half": apply(dated[:half]),
+        "second_half": apply(dated[half:]),
+        "reading": "Separation must point the same way in both halves "
+                   "before any rule ships.",
+    }
+
+
+def _v133_caution_mid_deep(entries):
+    rows = _v133_rows(entries)
+    mid = [e for e in rows if _v133_segment(e) == "caution-mid"]
+    candidates = _v133_candidate_splits(mid)
+    flag_rows = []
+    flag_counts = {}
+    for e in mid:
+        for f in set(_v133_flags(e)):
+            flag_counts[f] = flag_counts.get(f, 0) + 1
+    base_rate = _v133_rate(mid)["bad_rate"]
+    for flag, count in flag_counts.items():
+        if count >= 30:
+            with_flag = [e for e in mid if flag in _v133_flags(e)]
+            rate = _v133_rate(with_flag)
+            rate["flag"] = flag
+            if base_rate:
+                rate["lift_vs_mid"] = round(rate["bad_rate"] / base_rate, 2)
+            flag_rows.append(rate)
+    flag_rows.sort(key=lambda r: (r["bad_rate"] or 0), reverse=True)
+    best = candidates[0] if candidates else None
+    return {
+        "version": VERSION,
+        "era_cut": _V133_ERA_CUT,
+        "caution_mid": _v133_rate(mid),
+        "risk_score_auc_inside_mid": _v133_auc(mid),
+        "by_risk_band": _v133_band_table(mid, _v133_risk_band),
+        "by_liquidity_band": _v133_band_table(mid, _v100_liq_band),
+        "by_flag_count": _v133_band_table(
+            mid, lambda e: str(min(len(_v133_flags(e)), 6))),
+        "by_price_band": _v133_band_table(mid, _v100_price_band),
+        "flags_inside_mid_min30": flag_rows[:20],
+        "top_candidate_splits": candidates[:10],
+        "best_split_walk_forward": (
+            _v133_walk_forward(mid, best["split"]) if best else None),
+        "ship_rule": (
+            "Ship in V134 only if best split separates bad rates by "
+            "15+ points, both sides n>=80, same direction in both "
+            "walk-forward halves. Otherwise the middle needs the new "
+            "feature log (age/volume/holders) before it can split."
+        ),
+    }
+
+
+# ---------------- feature snapshot logging ----------------
+
+_V133_FEATURE_ALIASES = {
+    "age_hours": ("age_hours", "age_h", "token_age_hours", "pair_age_hours"),
+    "volume_24h": ("volume_24h", "volume24h", "vol_24h", "volume_usd_24h"),
+    "holders": ("holders", "holder_count", "holders_count", "total_holders"),
+    "top10_pct": ("top10_pct", "top_10_pct", "top_holders_pct",
+                  "top10_holders_pct", "concentration_pct"),
+    "mint_authority": ("mint_authority", "mintAuthority"),
+    "freeze_authority": ("freeze_authority", "freezeAuthority"),
+    "lp_burned_pct": ("lp_burned_pct", "lp_burned", "burned_pct"),
+    "lp_locked": ("lp_locked", "liquidity_locked"),
+    "rugcheck_score": ("rugcheck_score", "score_normalised", "rug_score"),
+    "buys_24h": ("buys_24h", "buys", "buy_count_24h"),
+    "sells_24h": ("sells_24h", "sells", "sell_count_24h"),
+    "price_change_1h": ("price_change_1h", "change_1h", "h1_change"),
+    "price_change_24h": ("price_change_24h", "change_24h", "h24_change"),
+    "market_cap": ("market_cap", "marketcap", "mcap"),
+    "fdv": ("fdv", "fully_diluted_valuation"),
+    "pair_count": ("pair_count", "pairs_count", "pool_count"),
+}
+
+
+def _v133_collect(obj, wanted, found, depth=0):
+    if depth > 5 or len(found) >= len(wanted):
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in wanted and wanted[key] not in found \
+                    and (value is None or isinstance(value, (int, float, bool, str))):
+                found[wanted[key]] = value
+            _v133_collect(value, wanted, found, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:20]:
+            _v133_collect(item, wanted, found, depth + 1)
+
+
+def _v133_snapshot(data):
+    if not isinstance(data, dict):
+        return None
+    mint = data.get("mint")
+    if not mint:
+        return None
+    wanted = {}
+    for field, aliases in _V133_FEATURE_ALIASES.items():
+        for alias in aliases:
+            wanted[alias] = field
+    found = {}
+    _v133_collect(data, wanted, found)
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    try:
+        flags = _v106_collect_flags(data)
+    except Exception:
+        flags = data.get("flags") if isinstance(data.get("flags"), list) else []
+    snap = {
+        "ts": int(_v133_time.time()),
+        "mint": mint,
+        "token": data.get("token") or data.get("symbol"),
+        "verdict": data.get("verdict") or decision.get("verdict"),
+        "display_label": data.get("display_label"),
+        "risk_score": data.get("risk_score", decision.get("risk_score")),
+        "liquidity_usd": data.get("liquidity_usd"),
+        "price_usd": data.get("price_usd"),
+        "flags": [f for f in flags if isinstance(f, str)][:30],
+        "completeness": dq.get("completeness"),
+        "reliability": dq.get("reliability"),
+        "label_rule": (data.get("label_applied") or {}).get("rule")
+        if isinstance(data.get("label_applied"), dict) else None,
+        "features": found,
+        "feature_coverage": round(len(found) / len(_V133_FEATURE_ALIASES), 3),
+        "version": VERSION,
+    }
+    return snap
+
+
+def _v133_persist_snapshot(data):
+    try:
+        snap = _v133_snapshot(data)
+        if not snap:
+            return
+        now = _v133_time.time()
+        last = _V133_SEEN.get(snap["mint"], 0)
+        if now - last < 600:
+            return
+        _V133_SEEN[snap["mint"]] = now
+        if len(_V133_SEEN) > 5000:
+            _V133_SEEN.clear()
+
+        def _run():
+            try:
+                _v123_upstash_cmd(["LPUSH", _V133_FEATURE_KEY, json.dumps(snap)])
+                _v123_upstash_cmd(["LTRIM", _V133_FEATURE_KEY, 0, 19999])
+            except Exception as exc:
+                print("[v133] feature persist failed: " + type(exc).__name__)
+
+        _v133_threading.Thread(target=_run, daemon=True).start()
+    except Exception as exc:
+        print("[v133] snapshot failed: " + type(exc).__name__)
+
+
+def _v133_feature_status():
+    raw = _v123_upstash_cmd(["LRANGE", _V133_FEATURE_KEY, 0, 199]) or []
+    snaps = []
+    for item in raw:
+        try:
+            snaps.append(json.loads(item) if isinstance(item, str) else item)
+        except Exception:
+            continue
+    total = _v123_upstash_cmd(["LLEN", _V133_FEATURE_KEY])
+    coverage = {}
+    for field in _V133_FEATURE_ALIASES:
+        hit = sum(1 for s in snaps
+                  if isinstance(s, dict) and field in (s.get("features") or {}))
+        coverage[field] = round(hit / len(snaps), 3) if snaps else None
+    return {
+        "version": VERSION,
+        "stored_snapshots": total,
+        "sampled": len(snaps),
+        "field_coverage_in_sample": coverage,
+        "latest": snaps[0] if snaps else None,
+        "reading": "Fields near 0 coverage are not in the omni payload "
+                   "under known names; tell Chief which ones and the "
+                   "alias map gets extended.",
+    }
+
+
+# ---------------- routes + omni intercept ----------------
+
+_v133_orig_install = install
+
+
+def install(app, g=None):
+    result = _v133_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import json as _v133_json
+
+        class _V133ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path in ("/v133-health", "/filter-strength",
+                                     "/caution-mid-deep", "/feature-log/status"):
+                    import asyncio as _asyncio
+                    try:
+                        if path == "/v133-health":
+                            payload = {"ok": True, "version": VERSION,
+                                       "feature": "caution-mid-deep+feature-log"}
+                        elif path == "/filter-strength":
+                            payload = await _asyncio.to_thread(
+                                lambda: _v133_filter_strength(_v100_fetch_ledger()))
+                        elif path == "/caution-mid-deep":
+                            payload = await _asyncio.to_thread(
+                                lambda: _v133_caution_mid_deep(_v100_fetch_ledger()))
+                        else:
+                            payload = await _asyncio.to_thread(_v133_feature_status)
+                        resp = JSONResponse(payload)
+                    except Exception as exc:
+                        resp = JSONResponse(
+                            {"ok": False, "error": type(exc).__name__,
+                             "detail": str(exc)[:200], "version": VERSION},
+                            status_code=503)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status == 200 and body:
+                    try:
+                        data = _v133_json.loads(body.decode(errors="ignore"))
+                        if isinstance(data, dict):
+                            _v133_persist_snapshot(data)
+                    except Exception:
+                        pass
+                for m in messages:
+                    await send(m)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V133ASGI):
+            app.inner = _V133ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V133ASGI)
+            mode = "middleware"
+        print("[v133] filter strength installed mode=" + mode)
+    except Exception as exc:
+        print("[v133] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
+# ============================================================
+# TVibe V134 APPEND PATCH - Methodology + canonical verdict
+# Paste at END of outcome_v92.py, AFTER V133.
+#
+# Takes the correct parts of the Grok University review and
+# ships them safely at the response layer. Scoring unchanged.
+# 1) GET /methodology: public rules, verdict mapping, guards,
+#    measured segment evidence, data sources, unknowns policy.
+# 2) /omni gains canonical_verdict (one vocabulary), legacy
+#    aliases for the old PASS/HOLD-BUY/SELL layer, and
+#    verdict_capped_by (always present, empty list if uncapped).
+# 3) data_quality always carries completeness + missing fields.
+# 4) Token-2022 / authority risk flags detected in shadow:
+#    mint_still_on, freeze_on, permanent_delegate, transfer_hook.
+#    Reported in risk_flags_shadow, verdict NOT changed until
+#    the feature log + outcomes measure their lift.
+# 5) Creator fields normalized into creator_shadow when present
+#    in the payload. Same rule: measure first, score later.
+# Routes: /v134-health /methodology
+# ============================================================
+VERSION = "V134"
+
+_V134_CANONICAL = {
+    "ok": ("ok", "PASS"),
+    "caution-low": ("caution-low", "HOLD"),
+    "caution": ("caution", "HOLD"),
+    "avoid": ("avoid", "SELL"),
+    "avoid-hype": ("avoid", "SELL"),
+    "unverified": ("unverified", "HOLD"),
+    "unknown": ("unverified", "HOLD"),
+}
+
+_V134_METHODOLOGY = {
+    "version": VERSION,
+    "name": "TVibe Solana risk filter",
+    "principle": "Measured, not promised. Unknown is never green. "
+                 "A verdict ranks relative risk; it is not a buy signal "
+                 "and PASS does not mean safe.",
+    "canonical_verdicts": {
+        "ok": "No major red flags in the data we could verify.",
+        "caution-low": "Caution, but in the measured low-risk slice: "
+                       "risk score <= 3 or liquidity > $100k, no strong hype flags.",
+        "caution": "Mixed or incomplete evidence. The middle segment; "
+                   "treat as unproven, not as safe.",
+        "avoid": "Red flags dominate, or caution carrying strong hype flags.",
+        "unverified": "Core data missing. No verdict is claimed.",
+    },
+    "legacy_aliases": {
+        "PASS": "ok",
+        "HOLD-BUY": "caution / caution-low (legacy label; TVibe does not "
+                    "issue buy recommendations)",
+        "SELL": "avoid",
+    },
+    "measured_evidence": {
+        "basis": "Resolved TVibe checks since 2026-12-05, suspect labels excluded",
+        "segments_bad_rate": {
+            "ok": {"n": 122, "bad_rate": 0.246},
+            "caution-low": {"n": 92, "bad_rate": 0.196},
+            "caution-mid": {"n": 1014, "bad_rate": 0.542},
+            "avoid": {"n": 141, "bad_rate": 0.716},
+            "avoid-hype": {"n": 387, "bad_rate": 0.861},
+        },
+        "note": "Bad outcome = rug, abandoned, liquidity pulled, or severe "
+                "price decay at outcome check. Live numbers: /filter-strength "
+                "and /caution-mid-deep.",
+    },
+    "public_rules": [
+        {"rule": "hype_guard_v106",
+         "when": "verdict ok + hype/new-pair flags",
+         "then": "capped to caution",
+         "evidence": "OK tokens carrying hype/new-pair flags died 94-98% "
+                     "of the time in resolved checks."},
+        {"rule": "hype_avoid_v116",
+         "when": "verdict caution + strong hype flag "
+                 "(high_activity, late_entry_risk, strong_momentum, "
+                 "high_turnover, dip_absorbed)",
+         "then": "avoid",
+         "evidence": "86.1% bad (n=387), worse than plain avoid at 71.6%."},
+        {"rule": "caution_low_v116",
+         "when": "verdict caution + (risk<=3 or liquidity>$100k) + no strong hype",
+         "then": "display caution-low, verdict stays caution",
+         "evidence": "19.6% bad (n=92). Still caution: unknowns remain."},
+        {"rule": "unknown_never_green",
+         "when": "core data missing or sources disagree",
+         "then": "unverified or capped verdict, listed in verdict_capped_by",
+         "evidence": "Missing data is treated as risk, never as safety."},
+    ],
+    "shadow_signals": {
+        "risk_flags_shadow": "Token-2022 and authority flags "
+                             "(mint_still_on, freeze_on, permanent_delegate, "
+                             "transfer_hook) are reported but do not change "
+                             "the verdict until outcome data measures them.",
+        "creator_shadow": "Creator history fields are normalized when "
+                          "present, same measure-first rule.",
+    },
+    "data_sources": [
+        "DexScreener / GeckoTerminal / Birdeye market data with fallbacks",
+        "RugCheck security data",
+        "Solana RPC on-chain checks (holders, authorities, LP)",
+        "TVibe resolved-outcome ledger for calibration",
+    ],
+    "calibration": "measured_calibration is recomputed from the resolved "
+                   "ledger on a rolling basis. Risk score ranks relative "
+                   "risk; it is not a probability.",
+    "agent_endpoints": ["/omni", "/check", "/batch", "/compare",
+                        "/pro_json", "/mcp", "/methodology",
+                        "/filter-strength", "/caution-mid-deep"],
+}
+
+
+def _v134_scan_keys(obj, wanted, found, depth=0):
+    if depth > 5:
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in wanted and wanted[key] not in found:
+                found[wanted[key]] = value
+            if isinstance(value, (dict, list)):
+                _v134_scan_keys(value, wanted, found, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:20]:
+            _v134_scan_keys(item, wanted, found, depth + 1)
+
+
+def _v134_shadow_flags(data):
+    wanted = {
+        "mint_authority_revoked": "mint_authority_revoked",
+        "freeze_authority_revoked": "freeze_authority_revoked",
+        "permanent_delegate": "permanent_delegate",
+        "permanentDelegate": "permanent_delegate",
+        "transfer_hook": "transfer_hook",
+        "transferHook": "transfer_hook",
+        "transfer_hook_program_id": "transfer_hook",
+    }
+    found = {}
+    _v134_scan_keys(data, wanted, found)
+    flags = []
+    if found.get("mint_authority_revoked") is False:
+        flags.append("mint_still_on")
+    if found.get("freeze_authority_revoked") is False:
+        flags.append("freeze_on")
+    for key in ("permanent_delegate", "transfer_hook"):
+        value = found.get(key)
+        if value not in (None, False, "", "11111111111111111111111111111111"):
+            flags.append(key)
+    return flags
+
+
+def _v134_creator_shadow(data):
+    wanted = {
+        "creator": "creator",
+        "creator_wallet": "creator",
+        "deployer": "creator",
+        "creator_launches": "launches",
+        "launch_count": "launches",
+        "creator_rug_rate": "prior_rug_rate",
+        "prior_rugs": "prior_rugs",
+        "wallet_age_days": "wallet_age_days",
+        "creator_age_days": "wallet_age_days",
+    }
+    found = {}
+    _v134_scan_keys(data, wanted, found)
+    return found or None
+
+
+def _v134_apply(data):
+    if not isinstance(data, dict):
+        return data
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
+    raw_label = str(data.get("display_label") or data.get("verdict")
+                    or decision.get("verdict") or "unknown").lower()
+    canonical, legacy = _V134_CANONICAL.get(raw_label, ("unverified", "HOLD"))
+    data["canonical_verdict"] = canonical
+    data["verdict_aliases"] = {
+        "canonical": canonical,
+        "display_label": raw_label,
+        "legacy_pro": legacy,
+    }
+
+    capped_by = []
+    for key in ("guard_applied", "label_applied"):
+        applied = data.get(key)
+        if isinstance(applied, dict) and applied.get("rule"):
+            capped_by.append(applied["rule"])
+    dq = data.get("data_quality") if isinstance(data.get("data_quality"), dict) else {}
+    if dq.get("completeness") is None:
+        try:
+            completeness, missing = _v106_completeness(data)
+            dq["completeness"] = completeness
+            dq.setdefault("missing", missing)
+        except Exception:
+            pass
+    if isinstance(dq.get("completeness"), (int, float)) and dq["completeness"] < 0.8:
+        capped_by.append("data_quality_partial")
+    unknowns = data.get("unknowns") or decision.get("unknowns") or []
+    if unknowns:
+        capped_by.append("unresolved_unknowns")
+    security = data.get("security") if isinstance(data.get("security"), dict) else {}
+    if security.get("available") is False:
+        capped_by.append("security_unavailable")
+    data["data_quality"] = dq
+    data["verdict_capped_by"] = capped_by
+
+    shadow = _v134_shadow_flags(data)
+    if shadow:
+        data["risk_flags_shadow"] = shadow
+    creator = _v134_creator_shadow(data)
+    if creator:
+        data["creator_shadow"] = creator
+    data["methodology"] = "/methodology"
+    return data
+
+
+_v134_orig_install = install
+
+
+def install(app, g=None):
+    result = _v134_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import json as _v134_json
+
+        class _V134ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path in ("/v134-health", "/methodology"):
+                    payload = ({"ok": True, "version": VERSION,
+                                "feature": "methodology+canonical-verdict"}
+                               if path == "/v134-health" else _V134_METHODOLOGY)
+                    resp = JSONResponse(payload)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    data = _v134_json.loads(body.decode(errors="ignore"))
+                    if isinstance(data, dict):
+                        new_body = _v134_json.dumps(_v134_apply(data)).encode()
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in (start.get("headers", []) if start else [])
+                    if k.lower() not in (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V134ASGI):
+            app.inner = _V134ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V134ASGI)
+            mode = "middleware"
+        print("[v134] methodology + canonical verdict installed mode=" + mode)
+    except Exception as exc:
+        print("[v134] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
