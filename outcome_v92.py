@@ -7488,3 +7488,256 @@ def install(app, g=None):
     except Exception as exc:
         print("[v134] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V135 APPEND PATCH - Caution-high label + combo splits
+# Paste at END of outcome_v92.py, AFTER V134.
+#
+# Evidence (V133 caution-mid-deep, live 2026-12-29, n=1866):
+#   ok 25.0% | caution-low 21.2% | caution-mid 54.0% (57.4%)
+#   avoid 71.6% | avoid-hype 85.6%
+#   risk-score AUC inside caution-mid = 0.5029 (no ranking)
+#   Best split: liquidity>=5000 bad 64.2% (n=357) vs
+#   liquidity<5000 bad 48.9% (n=714). Separation 15.3 pts,
+#   same direction both walk-forward halves
+#   (54.2/41.1 and 73.0/57.1). Meets ship criteria.
+#   Reading: inside caution-mid, tokens still carrying
+#   liquidity are still alive enough to rug/decay; dead pools
+#   already collapsed (dead_pool / no_recent_trades = 45.5%).
+# Ships: caution + liquidity>=5000 -> display caution-high,
+# verdict stays caution (64% is not avoid territory, 71.6%).
+# Also: /caution-combo tests two-factor cuts incl. the price
+# band signal (price>=1e-5: 66.2% n=343 vs 46.7% n=653)
+# with walk-forward, for the next cut. Methodology numbers
+# refreshed to the n=1866 measurement.
+# Routes: /v135-health /caution-combo
+# ============================================================
+VERSION = "V135"
+
+try:
+    _V134_METHODOLOGY["canonical_verdicts"]["caution-high"] = (
+        "Caution with liquidity >= $5k and no strong hype flags. "
+        "Measured 64.2% bad (n=357) vs 48.9% for caution under $5k. "
+        "Still caution, not avoid."
+    )
+    _V134_METHODOLOGY["measured_evidence"]["segments_bad_rate"] = {
+        "ok": {"n": 140, "bad_rate": 0.25},
+        "caution-low": {"n": 104, "bad_rate": 0.2115},
+        "caution-mid": {"n": 1071, "bad_rate": 0.5397},
+        "caution-high": {"n": 357, "bad_rate": 0.6415,
+                         "note": "subset of caution-mid, liquidity>=5000"},
+        "avoid": {"n": 148, "bad_rate": 0.7162},
+        "avoid-hype": {"n": 403, "bad_rate": 0.8561},
+    }
+    _V134_METHODOLOGY["public_rules"].append({
+        "rule": "caution_high_v135",
+        "when": "verdict caution + liquidity>=$5k + no strong hype",
+        "then": "display caution-high, verdict stays caution",
+        "evidence": "64.2% bad (n=357) vs 48.9% (n=714) under $5k; "
+                    "same direction in both walk-forward halves. "
+                    "Risk score does not rank inside caution-mid "
+                    "(AUC 0.5029), liquidity does.",
+    })
+except Exception:
+    pass
+
+
+def _v135_apply(data):
+    if not isinstance(data, dict):
+        return data
+    if str(data.get("verdict") or "").lower() != "caution":
+        return data
+    if str(data.get("display_label") or "").lower() != "caution":
+        return data
+    liq = data.get("liquidity_usd")
+    if not isinstance(liq, (int, float)) or isinstance(liq, bool) or liq < 5000:
+        return data
+    data["display_label"] = "caution-high"
+    data["canonical_verdict"] = "caution-high"
+    data["risk_tier"] = "high"
+    aliases = data.get("verdict_aliases")
+    if isinstance(aliases, dict):
+        aliases["canonical"] = "caution-high"
+        aliases["display_label"] = "caution-high"
+    data["label_applied"] = {
+        "rule": "caution_high_v135",
+        "from": "caution",
+        "to": "caution-high",
+        "evidence": "Since Dec 5, CAUTION tokens still carrying $5k+ "
+                    "liquidity ended bad 64.2% of the time (n=357) vs "
+                    "48.9% under $5k (n=714). Still caution, not avoid.",
+    }
+    for key in ("plain_english", "summary"):
+        text = str(data.get(key) or "")
+        if ": CAUTION" in text and "CAUTION-" not in text:
+            data[key] = text.replace(": CAUTION", ": CAUTION-HIGH", 1)
+    return data
+
+
+# ---------------- combo split analysis ----------------
+
+def _v135_liq(e):
+    return _v100_num(e.get("liquidity_usd")) or 0
+
+
+def _v135_price(e):
+    return _v100_num(e.get("price_usd")) or 0
+
+
+def _v135_has(e, *flags):
+    have = _v133_flags(e)
+    return any(f in have for f in flags)
+
+
+_V135_PREDICATES = [
+    ("liquidity>=5000", lambda e: _v135_liq(e) >= 5000),
+    ("liquidity_5k_15k", lambda e: 5000 <= _v135_liq(e) < 15000),
+    ("price>=1e-5", lambda e: _v135_price(e) >= 0.00001),
+    ("price>=1e-5_and_liq>=5000",
+     lambda e: _v135_price(e) >= 0.00001 and _v135_liq(e) >= 5000),
+    ("liq>=5000_and_active",
+     lambda e: _v135_liq(e) >= 5000
+     and not _v135_has(e, "dead_pool", "no_recent_trades")),
+    ("price>=1e-5_and_active",
+     lambda e: _v135_price(e) >= 0.00001
+     and not _v135_has(e, "dead_pool", "no_recent_trades")),
+    ("dead_or_no_recent_trades",
+     lambda e: _v135_has(e, "dead_pool", "no_recent_trades")),
+    ("new_or_extreme_turnover",
+     lambda e: _v135_has(e, "new_pair", "brand_new_pair", "extreme_turnover")),
+    ("holder_or_lp_flag",
+     lambda e: _v135_has(e, "dominant_holder", "lp_unverified",
+                         "high_holder_concentration")),
+    ("risk>30_and_liq>=5000",
+     lambda e: (_v100_score(e) or 0) > 30 and _v135_liq(e) >= 5000),
+    ("liq>=5000_and_price>=1e-6",
+     lambda e: _v135_liq(e) >= 5000 and _v135_price(e) >= 0.000001),
+]
+
+
+def _v135_combo(entries):
+    rows = _v133_rows(entries)
+    mid = [e for e in rows if _v133_segment(e) == "caution-mid"]
+    dated = sorted(mid, key=lambda e: _v100_num(e.get("ts")) or 0)
+    half = len(dated) // 2
+    halves = (dated[:half], dated[half:])
+    results = []
+    for name, pred in _V135_PREDICATES:
+        left = [e for e in mid if pred(e)]
+        left_ids = {id(e) for e in left}
+        right = [e for e in mid if id(e) not in left_ids]
+        if len(left) < 50 or len(right) < 50:
+            continue
+        wf = []
+        for part in halves:
+            part_left = [e for e in part if pred(e)]
+            part_ids = {id(e) for e in part_left}
+            part_right = [e for e in part if id(e) not in part_ids]
+            wf.append({"left": _v133_rate(part_left),
+                       "right": _v133_rate(part_right)})
+        left_rate = _v133_rate(left)
+        right_rate = _v133_rate(right)
+        results.append({
+            "split": name,
+            "left": left_rate,
+            "right": right_rate,
+            "separation_pts": round(
+                abs((left_rate["bad_rate"] or 0) - (right_rate["bad_rate"] or 0)) * 100, 1),
+            "info_gain": _v133_split_gain(mid, left, right),
+            "walk_forward": wf,
+        })
+    results.sort(key=lambda r: r["info_gain"], reverse=True)
+    return {
+        "version": VERSION,
+        "caution_mid": _v133_rate(mid),
+        "combo_splits": results,
+        "ship_rule": "Next label ships only if separation >=15 pts, "
+                     "both sides n>=80, same direction both halves, "
+                     "and it beats the shipped liquidity>=5000 cut "
+                     "(info_gain 0.0152) instead of relabeling it.",
+    }
+
+
+_v135_orig_install = install
+
+
+def install(app, g=None):
+    result = _v135_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+        import json as _v135_json
+
+        class _V135ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path in ("/v135-health", "/caution-combo"):
+                    import asyncio as _asyncio
+                    try:
+                        if path == "/v135-health":
+                            payload = {"ok": True, "version": VERSION,
+                                       "feature": "caution-high+combo-splits"}
+                        else:
+                            payload = await _asyncio.to_thread(
+                                lambda: _v135_combo(_v100_fetch_ledger()))
+                        resp = JSONResponse(payload)
+                    except Exception as exc:
+                        resp = JSONResponse(
+                            {"ok": False, "error": type(exc).__name__,
+                             "detail": str(exc)[:200], "version": VERSION},
+                            status_code=503)
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" or path != "/omni":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    data = _v135_json.loads(body.decode(errors="ignore"))
+                    if isinstance(data, dict):
+                        new_body = _v135_json.dumps(_v135_apply(data)).encode()
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in (start.get("headers", []) if start else [])
+                    if k.lower() not in (b"content-length", b"content-encoding", b"etag")
+                ]
+                headers.append((b"content-length", str(len(new_body)).encode()))
+                await send({"type": "http.response.start", "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body", "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V135ASGI):
+            app.inner = _V135ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V135ASGI)
+            mode = "middleware"
+        print("[v135] caution-high installed mode=" + mode)
+    except Exception as exc:
+        print("[v135] install failed: " + type(exc).__name__ + ": " + str(exc)[:160])
+    return result
