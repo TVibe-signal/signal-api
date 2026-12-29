@@ -8376,3 +8376,76 @@ def install(app, g=None):
         print("[v138] install failed: " + type(exc).__name__
               + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V139 APPEND PATCH - One canonical human verdict
+# Paste at END of outcome_v92.py, AFTER V138.
+#
+# Found live 2026-12-29 on CLANK:
+#   /home + /omni : CAUTION-HIGH, risk 21, LP 99.41% locked
+#                   or burned (RugCheck), mint/freeze revoked.
+#   /pro (legacy) : Grade D SELL, DON'T BUY, risk 54,
+#                   "LP lock NOT verified, dev could pull".
+# Two engines, two scores, opposite LP claims on one token.
+# The measured outcome ladder (ok / caution / caution-high /
+# avoid) lives on omni. Legacy Pro grade is unmeasured.
+# Fix: human pages /pro and /simple redirect to
+# /home?mint=... so every user sees the canonical verdict.
+# Agent surfaces unchanged: /omni, /pro_json, /check, MCP.
+# Root landing form posts to /pro, so it now lands on the
+# canonical card too.
+# Routes: /v139-health
+# ============================================================
+import urllib.parse as _v139_parse
+
+VERSION = "V139"
+
+_v139_orig_install = install
+
+
+def install(app, g=None):
+    result = _v139_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse, RedirectResponse
+
+        class _V139ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v139-health":
+                    resp = JSONResponse(
+                        {"ok": True, "version": VERSION,
+                         "feature": "canonical-human-verdict"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") == "http" and method == "GET" \
+                        and path in ("/pro", "/simple"):
+                    query = _v139_parse.parse_qs(
+                        (scope.get("query_string") or b"").decode(
+                            errors="ignore"))
+                    mint = (query.get("mint") or [""])[0].strip()
+                    target = "/home"
+                    if mint:
+                        target += "?mint=" + _v139_parse.quote(mint)
+                    resp = RedirectResponse(target, status_code=302)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") if hasattr(app, "__dict__") else None
+        if outer_inner is not None and not isinstance(outer_inner, _V139ASGI):
+            app.inner = _V139ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V139ASGI)
+            mode = "middleware"
+        print("[v139] canonical redirect installed mode=" + mode)
+    except Exception as exc:
+        print("[v139] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
