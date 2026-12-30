@@ -23,6 +23,7 @@ PATHS = {
     "/signal/omni", "/signal/omni/", "/omni_pro", "/omni_pro/",
 }
 HEALTH_PATH = "/safety-gate-health"
+SELFTEST_PATH = "/safety-gate-selftest"
 MAJORS = {
     "So11111111111111111111111111111111111111112",   # wSOL
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
@@ -57,7 +58,7 @@ def reason_for(mint):
     if not isinstance(a, dict) or not a.get("available") or not a.get("exists"):
         result = ("authority_unverified", 2,
                   "Mint/freeze authority could not be verified, so this cannot be called OK.")
-        _store(mint, result, ttl=30)  # short negative cache: retry soon, no RPC hammering
+        _store(mint, result, ttl=30)
         return result
     codes, humans, target = [], [], 0
     if a.get("mint_authority") is not None:
@@ -155,7 +156,6 @@ def _fix_text(d, code, target, human):
         flag = "safety_gate:" + code
         if flag not in flags:
             flags.append(flag)
-    # Drop stale positives that contradict the cap.
     positives = d.get("positives")
     if isinstance(positives, list):
         drop = []
@@ -196,11 +196,8 @@ def apply(body, result):
             capped_from = p.get("verdict")
         part_needs = _needs_cap([p], target)
         _downgrade(p, code, target)
-        # Top-level text is what the card reads, so always fix it;
-        # nested parts only when they were actually capped.
         if p is body or part_needs:
             _fix_text(p, code, target, human)
-    # The old signature no longer matches the edited body.
     for p in parts:
         p.pop("attestation", None)
         p.pop("signature", None)
@@ -226,8 +223,50 @@ class _Gated:
         return getattr(self._inner, name)
 
 
+def _selftest():
+    """Synthetic cap tests, no RPC. GET /safety-gate-selftest."""
+    cases = []
+    body = {"mint": "selftest1", "verdict": "caution-low", "action": "pass",
+            "plain_english": "Looks OK.", "cautions": ["Thin liquidity"],
+            "positives": ["Mint authority revoked"],
+            "decision": {"verdict": "caution-low", "action": "pass"}}
+    fired = apply(body, ("mint_authority_active", 2,
+                         "Mint authority is still active, supply can be inflated."))
+    cases.append({"case": "caution-low + mint active", "fired": fired,
+                  "verdict": body["verdict"], "action": body["action"],
+                  "cautions_first": body["cautions"][0],
+                  "plain_english": body["plain_english"],
+                  "positives": body["positives"],
+                  "capped_from": body["safety_gate_detail"]["capped_from"],
+                  "pass": fired and body["verdict"] == "caution"
+                          and body["decision"]["verdict"] == "caution"
+                          and body["positives"] == []})
+    body = {"mint": "selftest2", "verdict": "ok", "action": "pass", "cautions": []}
+    fired = apply(body, ("permanent_delegate", 4,
+                         "A permanent delegate can take tokens from any wallet."))
+    cases.append({"case": "ok + permanent delegate", "fired": fired,
+                  "verdict": body["verdict"], "action": body["action"],
+                  "pass": fired and body["verdict"] == "avoid"})
+    body = {"mint": "selftest3", "verdict": "avoid", "action": "skip", "cautions": []}
+    fired = apply(body, ("permanent_delegate", 4,
+                         "A permanent delegate can take tokens from any wallet."))
+    cases.append({"case": "avoid already", "fired": fired,
+                  "verdict": body["verdict"],
+                  "pass": (not fired) and "safety_gate" not in body})
+    return {"safety_gate": VERSION, "selftest": cases,
+            "pass": all(c["pass"] for c in cases)}
+
+
 def wrap(app):
     async def gated(scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "GET" \
+                and scope.get("path") == SELFTEST_PATH:
+            raw = json.dumps(_selftest()).encode()
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", b"application/json"),
+                                    (b"content-length", str(len(raw)).encode())]})
+            await send({"type": "http.response.body", "body": raw})
+            return
         if scope.get("type") == "http" and scope.get("method") == "GET" \
                 and scope.get("path") == HEALTH_PATH:
             raw = json.dumps({
@@ -252,7 +291,7 @@ def wrap(app):
                 start.update(msg)
                 return
             if msg["type"] != "http.response.body":
-                return  # trailers etc.: dropped, body is re-sent whole
+                return
             chunks.append(msg.get("body", b""))
             if msg.get("more_body"):
                 return
@@ -273,7 +312,7 @@ def wrap(app):
                         raw = json.dumps(body).encode()
                         changed = True
             except (ValueError, AttributeError):
-                pass  # not a JSON object: pass through unchanged
+                pass
             headers = [h for h in start.get("headers", [])
                        if h[0].lower() != b"content-length"
                        and not (changed and h[0].lower() in (b"etag", b"content-md5"))]
