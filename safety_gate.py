@@ -23,7 +23,6 @@ PATHS = {
     "/signal/omni", "/signal/omni/", "/omni_pro", "/omni_pro/",
 }
 HEALTH_PATH = "/safety-gate-health"
-SELFTEST_PATH = "/safety-gate-selftest"
 MAJORS = {
     "So11111111111111111111111111111111111111112",   # wSOL
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
@@ -40,9 +39,11 @@ _RANK = {
 _TARGET_NAME = {2: "caution", 4: "avoid"}
 _cache = {}
 
+
 def _lookup(mint):
     import pro_engine
     return pro_engine.task_authority(mint)
+
 
 def reason_for(mint):
     """-> (code, target_rank, human_text) or None when nothing caps."""
@@ -81,13 +82,16 @@ def reason_for(mint):
     _store(mint, result, ttl=300)
     return result
 
+
 def _store(mint, result, ttl):
     if len(_cache) > 2000:
         _cache.clear()
     _cache[mint] = (time.time(), result, ttl)
 
+
 def _rank(value):
     return _RANK.get(str(value).strip().lower())
+
 
 def _needs_cap(parts, target):
     for p in parts:
@@ -103,6 +107,7 @@ def _needs_cap(parts, target):
         if str(p.get("label")).strip().lower() in ("pass", "ok"):
             return True
     return False
+
 
 def _downgrade(d, code, target):
     if not isinstance(d, dict):
@@ -123,18 +128,165 @@ def _downgrade(d, code, target):
         d["grade"] = "D" if target >= 4 else "C"
     d["verdict_capped_by"] = code
 
+
 def _prepend_str_list(d, key, text):
     v = d.get(key)
     if isinstance(v, list) and (not v or isinstance(v[0], str)) and text not in v:
         v.insert(0, text)
+
 
 def _append_sentence(d, key, sentence, prepend=False):
     v = d.get(key)
     if isinstance(v, str) and v and sentence not in v:
         d[key] = (sentence + " " + v) if prepend else (v.rstrip() + " " + sentence)
 
+
 def _fix_text(d, code, target, human):
     if not isinstance(d, dict):
         return
     name = _TARGET_NAME.get(target, "caution").upper()
-    sentence = "Capped to %s by safety
+    sentence = "Capped to %s by safety gate: %s" % (name, human)
+    _prepend_str_list(d, "cautions", human)
+    _prepend_str_list(d, "warnings", human)
+    if code == "authority_unverified":
+        _prepend_str_list(d, "unknowns", "Mint/freeze authority could not be verified.")
+    flags = d.get("flags")
+    if isinstance(flags, list) and (not flags or isinstance(flags[0], str)):
+        flag = "safety_gate:" + code
+        if flag not in flags:
+            flags.append(flag)
+    # Drop stale positives that contradict the cap.
+    positives = d.get("positives")
+    if isinstance(positives, list):
+        drop = []
+        if "mint_authority_active" in code:
+            drop.append("mint authority revoked")
+        if "freeze_authority_active" in code:
+            drop.append("freeze authority revoked")
+            drop.append("freeze revoked")
+        if drop:
+            d["positives"] = [p for p in positives
+                              if not (isinstance(p, str)
+                                      and any(x in p.lower() for x in drop))]
+    pe = d.get("plain_english")
+    if isinstance(pe, dict):
+        _prepend_str_list(pe, "top_reasons", human)
+        if code == "authority_unverified":
+            _prepend_str_list(pe, "unknowns",
+                              "Mint/freeze authority could not be verified.")
+        _append_sentence(pe, "headline", sentence)
+    else:
+        _append_sentence(d, "plain_english", sentence, prepend=True)
+    for key in ("summary", "summary_text", "share_text", "copy_text",
+                "why", "reason", "explanation", "headline", "action_line"):
+        _append_sentence(d, key, sentence)
+
+
+def apply(body, result):
+    code, target, human = result
+    parts = []
+    for p in (body, body.get("decision"), body.get("filter")):
+        if isinstance(p, dict) and all(p is not q for q in parts):
+            parts.append(p)
+    if not _needs_cap(parts, target):
+        return False
+    capped_from = None
+    for p in parts:
+        if capped_from is None and p.get("verdict") is not None:
+            capped_from = p.get("verdict")
+        part_needs = _needs_cap([p], target)
+        _downgrade(p, code, target)
+        # Top-level text is what the card reads, so always fix it;
+        # nested parts only when they were actually capped.
+        if p is body or part_needs:
+            _fix_text(p, code, target, human)
+    # The old signature no longer matches the edited body.
+    for p in parts:
+        p.pop("attestation", None)
+        p.pop("signature", None)
+    body["safety_gate"] = code
+    body["safety_gate_detail"] = {
+        "version": VERSION, "reason": code, "human": human,
+        "capped_from": capped_from,
+        "capped_to": _TARGET_NAME.get(target, "caution"),
+    }
+    return True
+
+
+class _Gated:
+    """ASGI wrapper that still exposes .router, .state, .routes of the real app."""
+
+    def __init__(self, asgi, inner):
+        self._asgi, self._inner = asgi, inner
+
+    async def __call__(self, scope, receive, send):
+        await self._asgi(scope, receive, send)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def wrap(app):
+    async def gated(scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "GET" \
+                and scope.get("path") == HEALTH_PATH:
+            raw = json.dumps({
+                "safety_gate": VERSION, "installed": True,
+                "paths": sorted(PATHS), "cache_entries": len(_cache),
+            }).encode()
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", b"application/json"),
+                                    (b"content-length", str(len(raw)).encode())]})
+            await send({"type": "http.response.body", "body": raw})
+            return
+        if scope.get("type") != "http" or scope.get("method") not in ("GET", "POST") \
+                or scope.get("path") not in PATHS:
+            return await app(scope, receive, send)
+        scope = dict(scope)
+        scope["headers"] = [h for h in scope.get("headers", [])
+                            if h[0].lower() != b"accept-encoding"]
+        start, chunks = {}, []
+
+        async def capture(msg):
+            if msg["type"] == "http.response.start":
+                start.update(msg)
+                return
+            if msg["type"] != "http.response.body":
+                return  # trailers etc.: dropped, body is re-sent whole
+            chunks.append(msg.get("body", b""))
+            if msg.get("more_body"):
+                return
+            raw = b"".join(chunks)
+            changed = False
+            try:
+                body = json.loads(raw)
+                query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+                mint = ""
+                if isinstance(body, dict):
+                    mint = str(body.get("mint") or "").strip()
+                if not mint:
+                    mint = (query.get("mint") or [""])[0].strip()
+                if start.get("status") == 200 and mint and mint not in MAJORS \
+                        and isinstance(body, dict):
+                    result = await asyncio.to_thread(reason_for, mint)
+                    if result and apply(body, result):
+                        raw = json.dumps(body).encode()
+                        changed = True
+            except (ValueError, AttributeError):
+                pass  # not a JSON object: pass through unchanged
+            headers = [h for h in start.get("headers", [])
+                       if h[0].lower() != b"content-length"
+                       and not (changed and h[0].lower() in (b"etag", b"content-md5"))]
+            headers.append((b"content-length", str(len(raw)).encode()))
+            await send({**start, "headers": headers})
+            await send({"type": "http.response.body", "body": raw})
+
+        await app(scope, receive, capture)
+
+    print("[v144] safety gate installed: cap ok/caution-low to caution on "
+          "mint/freeze active or unverified, permanent delegate / "
+          "non-transferable to avoid; health at " + HEALTH_PATH)
+    return _Gated(gated, app)
+
+
+__all__ = ["wrap", "apply", "reason_for", "VERSION", "PATHS"]
