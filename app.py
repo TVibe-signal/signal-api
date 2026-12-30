@@ -3038,3 +3038,9 @@ try:
     outcome_v92.install(app)
 except Exception as e:
     print("[v92] install failed", e)
+try:
+    import safety_gate
+    app = safety_gate.wrap(app)
+    g["app"] = app
+except Exception as _e_sg:
+    print(f"[v144] safety gate FAILED (app still boots): {_e_sg}")
