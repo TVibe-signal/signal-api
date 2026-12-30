@@ -9078,3 +9078,332 @@ def install(app, g=None):
         print("[v141] install failed: " + type(exc).__name__
               + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V142 APPEND PATCH - Card clarity
+# Paste at END of outcome_v92.py, AFTER V141.
+#
+# Hunger capture #1 (2026-12-30 12:34, feeling 4):
+# "CAUTION-HIGH with risk 8 reads as safe to strangers.
+#  Score and segment need separate labels."
+# Evidence, QUANT omni 2026-12-30:
+# - display_label caution-high via caution_high_v136,
+#   segment ended bad 70.3% (n=327), but risk_score 8 and
+#   plain_english says "risk 8/100" with no segment number.
+# - unknowns has 5 entries: LP burn/lock unverified twice
+#   in two wordings, plus an internal attention-residual
+#   alpha line that reads "suggests ok" under CAUTION-HIGH.
+# - summary says "(full data)" and completeness is 1.0
+#   while 5 unknowns remain.
+# Fix, presentation only, no verdict or scoring change:
+# 1) display block: flag_score vs segment_bad_rate_pct /
+#    segment_n, verdict_driver = segment | flags, reading.
+# 2) plain_english / summary: "risk X/100" becomes
+#    "flag score X/100; segment bad rate Y% (n=Z)" when a
+#    label rule fired; "(full data)" becomes
+#    "(data fields complete; unknowns remain)".
+# 3) unknowns deduped semantically (LP variants collapse
+#    to one canonical line); internal residual/alpha lines
+#    move to internal_unknowns, still in raw JSON for
+#    agents, off the public card. filter.unknowns_n and
+#    data_quality.unknowns_remaining stay consistent.
+# 4) /home gets a small script applying the same reading
+#    to the rendered card: risk -> flag score wording,
+#    residual lines hidden, duplicate LP lines hidden.
+# Routes: /v142-health
+# ============================================================
+import json as _v142_json
+import re as _v142_re
+
+VERSION = "V142"
+
+_V142_SCRIPT = """<script>/*v142-card-clarity*/(function(){
+var applying=false;
+function leafEls(){
+  return Array.from(document.querySelectorAll('li,p,span,div'))
+    .filter(function(el){return el.children.length===0;});
+}
+function clean(){
+  if(applying)return; applying=true;
+  try{
+    var walker=document.createTreeWalker(
+      document.body,NodeFilter.SHOW_TEXT);
+    var nodes=[];
+    while(walker.nextNode())nodes.push(walker.currentNode);
+    nodes.forEach(function(node){
+      var parent=node.parentElement;
+      if(!parent)return;
+      var tag=parent.tagName;
+      if(tag==='SCRIPT'||tag==='STYLE'||tag==='TEXTAREA'
+         ||tag==='INPUT')return;
+      var text=node.nodeValue;
+      var next=text
+        .replace(/\\brisk score\\b/gi,'flag score')
+        .replace(/\\brisk\\s+(\\d+(?:\\.\\d+)?)\\/100/gi,
+                 'flag score $1/100')
+        .replace(/\\(full data\\)/gi,
+                 '(data fields complete; unknowns remain)');
+      if(next!==text)node.nodeValue=next;
+    });
+    var lpSeen=false;
+    leafEls().forEach(function(el){
+      var text=el.textContent||'';
+      if(/attention residual/i.test(text)
+         ||text.indexOf('\\u03b1=')!==-1){
+        el.style.display='none'; return;
+      }
+      if(/LP burn\\/lock/i.test(text)){
+        if(lpSeen){el.style.display='none';}
+        else{lpSeen=true;}
+      }
+    });
+  }catch(e){}
+  applying=false;
+}
+if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',clean);
+}else{clean();}
+var timer=null;
+new MutationObserver(function(){
+  if(timer)clearTimeout(timer);
+  timer=setTimeout(clean,150);
+}).observe(document.documentElement,
+  {childList:true,subtree:true,characterData:true});
+})();</script>"""
+
+
+def _v142_segment(data):
+    label = data.get("label_applied")
+    if not isinstance(label, dict):
+        return None
+    evidence = str(label.get("evidence") or "")
+    rate = _v142_re.search(
+        r"ended bad\s+(\d+(?:\.\d+)?)%", evidence)
+    n = _v142_re.search(r"\(n=(\d+)\)", evidence)
+    if not rate:
+        return None
+    return {
+        "rule": label.get("rule"),
+        "bad_rate_pct": float(rate.group(1)),
+        "n": int(n.group(1)) if n else None,
+        "evidence": evidence,
+    }
+
+
+def _v142_clean_unknowns(unknowns):
+    public = []
+    internal = []
+    seen = set()
+    lp_canonical = None
+    for raw in unknowns or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        lower = text.lower()
+        if ("residual" in lower or "\u03b1" in text
+                or "alpha=" in lower or "base=" in lower):
+            internal.append(text)
+            continue
+        if ("lp burn/lock" in lower
+                or "liquidity lock/burn" in lower):
+            if "lp_unverified" in seen:
+                continue
+            seen.add("lp_unverified")
+            if "pumpswap" in lower:
+                lp_canonical = (
+                    "LP burn/lock unverified for this PumpSwap "
+                    "pool; unverified is not the same as bad.")
+            else:
+                lp_canonical = (
+                    "LP burn/lock unverified for this pool; "
+                    "unverified is not the same as bad.")
+            public.append(lp_canonical)
+            continue
+        key = _v142_re.sub(r"[^a-z0-9]+", " ", lower).strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        public.append(text)
+    return public, internal
+
+
+def _v142_apply(data):
+    if not isinstance(data, dict):
+        return data
+    segment = _v142_segment(data)
+    flag_score = data.get("risk_score")
+    label = str(data.get("display_label")
+                or data.get("canonical_verdict")
+                or data.get("verdict") or "")
+    if segment:
+        reading = (
+            "Flag score counts heuristic flags only. Verdict "
+            "follows the measured segment: "
+            + str(segment["bad_rate_pct"])
+            + "% ended bad"
+            + (" (n=" + str(segment["n"]) + ")"
+               if segment["n"] else "")
+            + ".")
+    else:
+        reading = (
+            "Flag score counts heuristic flags only. "
+            "It is not a probability and never means safe.")
+    data["display"] = {
+        "verdict_label": label,
+        "flag_score": flag_score,
+        "flag_score_label": "Flag score",
+        "segment_rule": segment["rule"] if segment else None,
+        "segment_bad_rate_pct":
+            segment["bad_rate_pct"] if segment else None,
+        "segment_n": segment["n"] if segment else None,
+        "verdict_driver": "segment" if segment else "flags",
+        "reading": reading,
+    }
+    before = len(data.get("unknowns") or [])
+    public, internal = _v142_clean_unknowns(data.get("unknowns"))
+    data["unknowns"] = public
+    if internal:
+        data["internal_unknowns"] = internal
+    decision = data.get("decision")
+    if isinstance(decision, dict):
+        d_public, d_internal = _v142_clean_unknowns(
+            decision.get("unknowns"))
+        decision["unknowns"] = d_public
+        if d_internal:
+            decision["internal_unknowns"] = d_internal
+    filt = data.get("filter")
+    if isinstance(filt, dict):
+        filt["unknowns_n"] = len(public)
+    quality = data.get("data_quality")
+    if isinstance(quality, dict):
+        quality["unknowns_remaining"] = len(public)
+        quality["completeness_note"] = (
+            "Completeness counts data fields present. "
+            "Unknowns can still remain.")
+    for key in ("plain_english", "summary"):
+        text = data.get(key)
+        if not isinstance(text, str) or not text:
+            continue
+        new = text.replace(
+            "(full data)",
+            "(data fields complete; unknowns remain)")
+        if flag_score is not None:
+            replacement = (
+                "flag score "
+                + str(int(round(float(flag_score)))) + "/100")
+            if segment:
+                replacement += (
+                    "; segment bad rate "
+                    + str(segment["bad_rate_pct"]) + "%"
+                    + (" (n=" + str(segment["n"]) + ")"
+                       if segment["n"] else ""))
+            new = _v142_re.sub(
+                r"risk\s+\d+(?:\.\d+)?/100", replacement,
+                new, flags=_v142_re.IGNORECASE)
+        data[key] = new
+    data["card_v142"] = {
+        "unknowns_before": before,
+        "unknowns_after": len(public),
+        "internal_moved": len(internal),
+        "verdict_driver": data["display"]["verdict_driver"],
+    }
+    return data
+
+
+_v142_orig_install = install
+
+
+def install(app, g=None):
+    result = _v142_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V142ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v142-health":
+                    resp = JSONResponse(
+                        {"ok": True, "version": VERSION,
+                         "feature": "card-clarity"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" \
+                        or path not in ("/omni", "/home"):
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    if path == "/omni":
+                        data = _v142_json.loads(
+                            body.decode(errors="ignore"))
+                        if isinstance(data, dict):
+                            data = _v142_apply(data)
+                            new_body = _v142_json.dumps(
+                                data).encode()
+                    else:
+                        text = body.decode(
+                            "utf-8", errors="ignore")
+                        if "v142-card-clarity" not in text:
+                            if "</body>" in text:
+                                text = text.replace(
+                                    "</body>",
+                                    _V142_SCRIPT + "</body>", 1)
+                            else:
+                                text = text + _V142_SCRIPT
+                            new_body = text.encode("utf-8")
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in
+                    (start.get("headers", []) if start else [])
+                    if k.lower() not in
+                    (b"content-length", b"content-encoding",
+                     b"etag")
+                ]
+                headers.append(
+                    (b"content-length",
+                     str(len(new_body)).encode()))
+                await send({"type": "http.response.start",
+                            "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body",
+                            "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") \
+            if hasattr(app, "__dict__") else None
+        if outer_inner is not None \
+                and not isinstance(outer_inner, _V142ASGI):
+            app.inner = _V142ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V142ASGI)
+            mode = "middleware"
+        print("[v142] card clarity installed mode=" + mode)
+    except Exception as exc:
+        print("[v142] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
