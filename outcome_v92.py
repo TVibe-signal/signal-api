@@ -8685,3 +8685,396 @@ def install(app, g=None):
         print("[v140] install failed: " + type(exc).__name__
               + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V141 APPEND PATCH - Hunger conduit
+# Paste at END of outcome_v92.py, AFTER V140.
+#
+# Founder rule, translated into the app:
+#   Feel it -> write it down immediately -> keep the conduit
+#   between raw perception and the measured system clear.
+# Two ends of the pipe:
+#   A) raw perception: X feed, chart, DM, gut feeling.
+#   B) measured system: ledger, calibration, shipped rules.
+# The pipe clogs when a feeling stays in the head, gets
+# edited before capture, or sits unreviewed past 24h.
+# This patch is the pipe, nothing else:
+# - GET  /hunger          private capture page (key required)
+# - POST /hunger/capture  raw note, optional mint/feeling,
+#                         mint auto-extracted from text,
+#                         stored in Upstash tvibe:hunger,
+#                         review_due = +24h, status=open
+# - GET  /hunger/log      latest captures + conduit status:
+#                         clear / clogged (stale open) / dry
+#                         (nothing captured today, VN time)
+# - POST /hunger/review   mark confirmed / killed /
+#                         converted / open with a note
+# Auth: ?key= or x-tvibe-key header matching CRON_KEY /
+# OUTCOME_KEY / CRON_SECRET / OUTCOME_CRON_KEY. Fail closed:
+# no key configured means no access. Notes are private.
+# No verdict, scoring, or public surface change.
+# A capture becomes a rule only through the normal path:
+# repeat -> shadow/sim -> walk-forward -> ship.
+# Routes: /v141-health
+# ============================================================
+import hmac as _v141_hmac
+import json as _v141_json
+import os as _v141_os
+import re as _v141_re
+import secrets as _v141_secrets
+import time as _v141_time
+import urllib.parse as _v141_parse
+
+VERSION = "V141"
+_V141_KEY = "tvibe:hunger"
+_V141_MINT_RE = _v141_re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
+_V141_STATUSES = ("open", "confirmed", "killed", "converted")
+
+
+def _v141_expected_key():
+    for name in ("CRON_KEY", "OUTCOME_KEY", "CRON_SECRET",
+                 "OUTCOME_CRON_KEY"):
+        value = (_v141_os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _v141_key_ok(scope):
+    expected = _v141_expected_key()
+    if not expected:
+        return False
+    qs = (scope.get("query_string") or b"").decode(errors="ignore")
+    provided = (_v141_parse.parse_qs(qs).get("key") or [""])[0]
+    if not provided:
+        for name, value in scope.get("headers") or []:
+            if name.lower() == b"x-tvibe-key":
+                provided = value.decode(errors="ignore")
+                break
+    return bool(provided) and _v141_hmac.compare_digest(
+        provided.strip(), expected)
+
+
+def _v141_vn_day(ts):
+    return _v141_time.strftime(
+        "%Y-%m-%d", _v141_time.gmtime(ts + 7 * 3600))
+
+
+def _v141_capture(payload):
+    text = str((payload or {}).get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty_text"}
+    if len(text) > 2000:
+        text = text[:2000]
+    mint = str((payload or {}).get("mint") or "").strip()
+    if not _V141_MINT_RE.fullmatch(mint or ""):
+        found = _V141_MINT_RE.search(text)
+        mint = found.group(0) if found else None
+    feeling = (payload or {}).get("feeling")
+    try:
+        feeling = max(1, min(5, int(feeling))) \
+            if feeling is not None else None
+    except Exception:
+        feeling = None
+    now = int(_v141_time.time())
+    entry = {
+        "id": str(now) + "-" + _v141_secrets.token_hex(3),
+        "ts": now,
+        "day_vn": _v141_vn_day(now),
+        "text": text,
+        "mint": mint,
+        "feeling": feeling,
+        "source": str((payload or {}).get("source")
+                      or "hunger_page")[:40],
+        "status": "open",
+        "review_due": now + 24 * 3600,
+        "review_note": None,
+        "reviewed_at": None,
+    }
+    stored = _v123_upstash_cmd(
+        ["LPUSH", _V141_KEY, _v141_json.dumps(entry)])
+    if stored is None:
+        return {"ok": False, "error": "upstash_unavailable"}
+    _v123_upstash_cmd(["LTRIM", _V141_KEY, 0, 4999])
+    return {"ok": True, "entry": entry}
+
+
+def _v141_entries(limit=100):
+    raw = _v123_upstash_cmd(
+        ["LRANGE", _V141_KEY, 0, max(0, limit - 1)]) or []
+    entries = []
+    for item in raw:
+        try:
+            entry = _v141_json.loads(item) \
+                if isinstance(item, str) else item
+        except Exception:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _v141_log():
+    entries = _v141_entries(200)
+    now = int(_v141_time.time())
+    today = _v141_vn_day(now)
+    open_entries = [e for e in entries
+                    if e.get("status") == "open"]
+    stale = [e for e in open_entries
+             if (e.get("review_due") or 0) < now]
+    captured_today = [e for e in entries
+                      if e.get("day_vn") == today]
+    if stale:
+        conduit = "clogged"
+    elif captured_today:
+        conduit = "clear"
+    else:
+        conduit = "dry"
+    return {
+        "ok": True,
+        "version": VERSION,
+        "conduit": conduit,
+        "reading": {
+            "clear": "Captured today, nothing stale. "
+                     "Energy is moving.",
+            "clogged": "Open captures past 24h. Review them "
+                       "before capturing more.",
+            "dry": "Nothing captured today. The hunger is "
+                   "there, the pipe is idle.",
+        }[conduit],
+        "counts": {
+            "sampled": len(entries),
+            "today": len(captured_today),
+            "open": len(open_entries),
+            "stale_open": len(stale),
+            "with_mint": sum(1 for e in entries if e.get("mint")),
+            "confirmed": sum(1 for e in entries
+                             if e.get("status") == "confirmed"),
+            "killed": sum(1 for e in entries
+                          if e.get("status") == "killed"),
+            "converted": sum(1 for e in entries
+                             if e.get("status") == "converted"),
+        },
+        "stale": stale[:20],
+        "latest": entries[:50],
+    }
+
+
+def _v141_review(payload):
+    entry_id = str((payload or {}).get("id") or "").strip()
+    status = str((payload or {}).get("status") or "").strip()
+    if status not in _V141_STATUSES:
+        return {"ok": False, "error": "bad_status"}
+    raw = _v123_upstash_cmd(["LRANGE", _V141_KEY, 0, 499]) or []
+    for index, item in enumerate(raw):
+        try:
+            entry = _v141_json.loads(item) \
+                if isinstance(item, str) else item
+        except Exception:
+            continue
+        if isinstance(entry, dict) and entry.get("id") == entry_id:
+            entry["status"] = status
+            entry["review_note"] = str(
+                (payload or {}).get("note") or "")[:500] or None
+            entry["reviewed_at"] = int(_v141_time.time())
+            _v123_upstash_cmd(
+                ["LSET", _V141_KEY, index,
+                 _v141_json.dumps(entry)])
+            return {"ok": True, "entry": entry}
+    return {"ok": False, "error": "not_found"}
+
+
+_V141_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TVibe Hunger</title>
+<style>
+body{background:#0b0f14;color:#e6edf3;font-family:system-ui,sans-serif;
+margin:0;padding:20px;max-width:640px;margin:auto}
+h1{font-size:22px;margin:8px 0 4px}
+.sub{color:#8b949e;font-size:14px;margin-bottom:16px}
+textarea,input{width:100%;box-sizing:border-box;background:#161b22;
+color:#e6edf3;border:1px solid #30363d;border-radius:10px;
+padding:12px;font-size:16px;margin-bottom:10px}
+textarea{min-height:110px}
+button{background:#2ea043;color:#fff;border:0;border-radius:10px;
+padding:12px 18px;font-size:16px;width:100%}
+.feel{display:flex;gap:8px;margin-bottom:10px}
+.feel button{background:#21262d;padding:10px 0}
+.feel button.on{background:#2ea043}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;
+padding:12px;margin-top:10px;font-size:14px}
+.meta{color:#8b949e;font-size:12px;margin-top:6px}
+.row{display:flex;gap:6px;margin-top:8px}
+.row button{background:#21262d;font-size:13px;padding:8px 0}
+#status{font-weight:700;margin:14px 0 4px}
+</style></head><body>
+<h1>Feel it. Write it down.</h1>
+<div class="sub">Raw first, judgment later. Keep the conduit clear.</div>
+<input id="key" type="password" placeholder="Key (saved on this device)">
+<textarea id="text" placeholder="What did you just feel or notice?"></textarea>
+<input id="mint" placeholder="Mint (optional, auto-detected from text)">
+<div class="feel" id="feel"></div>
+<button onclick="capture()">Capture now</button>
+<div id="status"></div>
+<div id="list"></div>
+<script>
+var feeling=null;
+var keyEl=document.getElementById('key');
+keyEl.value=localStorage.getItem('tvibe_hunger_key')||'';
+var feelEl=document.getElementById('feel');
+[1,2,3,4,5].forEach(function(n){
+  var b=document.createElement('button');b.textContent=n;
+  b.onclick=function(){feeling=n;
+    Array.from(feelEl.children).forEach(function(x){x.className='';});
+    b.className='on';};
+  feelEl.appendChild(b);
+});
+function headers(){var k=keyEl.value.trim();
+  localStorage.setItem('tvibe_hunger_key',k);
+  return {'Content-Type':'application/json','x-tvibe-key':k};}
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,
+  function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+async function capture(){
+  var text=document.getElementById('text').value.trim();
+  if(!text){return;}
+  var r=await fetch('/hunger/capture',{method:'POST',headers:headers(),
+    body:JSON.stringify({text:text,
+      mint:document.getElementById('mint').value.trim()||null,
+      feeling:feeling,source:'hunger_page'})});
+  var d=await r.json().catch(function(){return {};});
+  if(d.ok){document.getElementById('text').value='';
+    document.getElementById('mint').value='';feeling=null;
+    Array.from(feelEl.children).forEach(function(x){x.className='';});
+    load();}
+  else{document.getElementById('status').textContent=
+    'Error: '+(d.error||r.status);}
+}
+async function review(id,status){
+  await fetch('/hunger/review',{method:'POST',headers:headers(),
+    body:JSON.stringify({id:id,status:status})});
+  load();
+}
+async function load(){
+  var r=await fetch('/hunger/log',{headers:headers()});
+  var d=await r.json().catch(function(){return {};});
+  var st=document.getElementById('status');
+  if(!d.ok){st.textContent='Enter key, then capture or reload.';
+    return;}
+  st.textContent='Conduit: '+d.conduit.toUpperCase()+' | today '+
+    d.counts.today+' | open '+d.counts.open+
+    ' | stale '+d.counts.stale_open;
+  document.getElementById('list').innerHTML=(d.latest||[]).map(
+    function(e){
+      var when=new Date(e.ts*1000).toLocaleString();
+      var btns=e.status==='open'?
+        '<div class="row">'+
+        ['confirmed','killed','converted'].map(function(s){
+          return '<button onclick="review(\\''+e.id+'\\',\\''+s+
+            '\\')">'+s+'</button>';}).join('')+'</div>':'';
+      return '<div class="card">'+esc(e.text)+
+        '<div class="meta">'+esc(e.status)+' | '+when+
+        (e.feeling?' | feeling '+e.feeling:'')+
+        (e.mint?' | '+esc(e.mint.slice(0,8))+'...':'')+
+        '</div>'+btns+'</div>';
+    }).join('');
+}
+load();
+keyEl.addEventListener('change',load);
+</script></body></html>"""
+
+
+_v141_orig_install = install
+
+
+def install(app, g=None):
+    result = _v141_orig_install(app, g)
+    try:
+        from fastapi.responses import HTMLResponse, JSONResponse
+
+        class _V141ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def _body_json(self, receive):
+                body = b""
+                while True:
+                    message = await receive()
+                    if message.get("type") == "http.request":
+                        body += message.get("body") or b""
+                        if not message.get("more_body"):
+                            break
+                    elif message.get("type") == "http.disconnect":
+                        break
+                if not body:
+                    return {}
+                try:
+                    data = _v141_json.loads(
+                        body.decode(errors="ignore"))
+                    return data if isinstance(data, dict) else {}
+                except Exception:
+                    form = _v141_parse.parse_qs(
+                        body.decode(errors="ignore"))
+                    return {k: v[0] for k, v in form.items() if v}
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v141-health":
+                    resp = JSONResponse(
+                        {"ok": True, "version": VERSION,
+                         "feature": "hunger-conduit"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" \
+                        or path not in ("/hunger", "/hunger/capture",
+                                        "/hunger/log",
+                                        "/hunger/review"):
+                    await self.inner(scope, receive, send)
+                    return
+                import asyncio as _asyncio
+                if path == "/hunger" and method == "GET":
+                    resp = HTMLResponse(_V141_PAGE)
+                    await resp(scope, receive, send)
+                    return
+                if not _v141_key_ok(scope):
+                    resp = JSONResponse(
+                        {"ok": False, "error": "unauthorized"},
+                        status_code=401)
+                    await resp(scope, receive, send)
+                    return
+                if path == "/hunger/log" and method == "GET":
+                    report = await _asyncio.to_thread(_v141_log)
+                    resp = JSONResponse(report)
+                    await resp(scope, receive, send)
+                    return
+                if method == "POST" and path in (
+                        "/hunger/capture", "/hunger/review"):
+                    payload = await self._body_json(receive)
+                    fn = _v141_capture \
+                        if path == "/hunger/capture" \
+                        else _v141_review
+                    report = await _asyncio.to_thread(fn, payload)
+                    resp = JSONResponse(
+                        report,
+                        status_code=200 if report.get("ok") else 400)
+                    await resp(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") \
+            if hasattr(app, "__dict__") else None
+        if outer_inner is not None \
+                and not isinstance(outer_inner, _V141ASGI):
+            app.inner = _V141ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V141ASGI)
+            mode = "middleware"
+        print("[v141] hunger conduit installed mode=" + mode)
+    except Exception as exc:
+        print("[v141] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
