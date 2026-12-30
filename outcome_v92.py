@@ -9407,3 +9407,319 @@ def install(app, g=None):
         print("[v142] install failed: " + type(exc).__name__
               + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V143 APPEND PATCH - Readability
+# Paste at END of outcome_v92.py, AFTER V142.
+#
+# Evidence, GEN card screenshot 2026-12-30 17:44 and flow
+# clarified 17:49: light landing page promises
+# PASS / HOLD-BUY / SELL, pressing CHECK jumps to the dark
+# /home?mint=... card speaking CAUTION-HIGH. Two surfaces,
+# two vocabularies, no back link, and the auto-check runs
+# before the V117 wrapper installs so check_run stayed 0
+# today despite real checks.
+# - CAUTION-HIGH renders white: home CSS has .caution but
+#   no .caution-high / .caution-low color, so the most
+#   important word on the card carries no severity color.
+# - Flag score, segment bad rate and liquidity are buried
+#   inside one repeated plain_english paragraph.
+# - Cautions / Unknowns headings are tiny grey text, list
+#   items have no separation, proof block is a dense wall.
+# Fix, presentation only, no verdict or scoring change:
+# 1) Severity colors for every display label, larger
+#    verdict, brighter body text, more line spacing.
+# 2) Three metric tiles parsed from the rendered card:
+#    Flag score / Segment bad rate / Liquidity.
+# 3) Section headings, list cards, evidence box label
+#    renamed from rule id to "Why this verdict:".
+# 4) Mobile: mint input and CHECK stack full width,
+#    example buttons share the row evenly.
+# 5) Plain action line under the verdict bridging the
+#    landing vocabulary without false certainty, a Back
+#    button when arriving from the landing page, and
+#    check_run counted once for mint-param auto-checks.
+# Routes: /v143-health
+# ============================================================
+VERSION = "V143"
+
+_V143_STYLE = r"""<style>/*v143-readability*/
+body{font-size:16px}
+input,button{box-sizing:border-box}
+.wrap{max-width:720px;padding:30px 18px 64px}
+h1{font-size:34px;letter-spacing:-.5px}
+.sub{color:#b7c2cf;font-size:16px;line-height:1.65;margin-bottom:20px}
+.box{gap:10px}
+input{min-height:52px;font-size:16px;border-radius:12px;padding:0 16px}
+button{min-height:52px;border-radius:12px;font-size:16px}
+.examples{gap:10px;margin-top:12px}
+.examples button{flex:1;min-height:44px;font-size:15px}
+#out{margin-top:22px;border-radius:16px;padding:22px;line-height:1.65}
+#out .verdict{font-size:38px;line-height:1.1;letter-spacing:.2px}
+#out .verdict.ok{color:#00e5a0}
+#out .verdict.caution-low{color:#b8e986}
+#out .verdict.caution{color:#ffd166}
+#out .verdict.caution-high{color:#ffb020}
+#out .verdict.avoid{color:#ff4d8d}
+.v143-token{color:#c7d0da;font-size:16px;margin-top:6px}
+.v143-token b{color:#fff;font-size:18px}
+.v143-action{background:#0b1017;border:1px solid #26303d;border-left:5px solid #9aa7b4;border-radius:12px;color:#fff;font-size:18px;font-weight:750;line-height:1.45;margin-top:16px;padding:13px 15px}
+.v143-back{background:transparent;border:1px solid #26303d;color:#c7d0da;min-height:42px;margin:0 0 18px;padding:0 15px;font-size:15px}
+.v143-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0 4px}
+.v143-tile{background:#0b1017;border:1px solid #26303d;border-radius:12px;padding:12px}
+.v143-tile-label{color:#9aa7b4;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;line-height:1.35}
+.v143-tile-value{color:#fff;font-size:24px;font-weight:800;line-height:1.2;margin-top:4px}
+.v143-tile-note{color:#9aa7b4;font-size:12px;line-height:1.4;margin-top:3px}
+.v143-summary{background:#0b1017;border:1px solid #1f2937;border-radius:12px;color:#dbe4ee;font-size:16px;line-height:1.7;margin:16px 0 4px;padding:14px 16px}
+#out p.meta.v143-heading{color:#e8ecf1;font-size:13px;font-weight:800;letter-spacing:.09em;margin:22px 0 8px;text-transform:uppercase}
+#out ul{list-style:none;margin:0;padding:0}
+#out ul li{background:#0b1017;border:1px solid #1f2937;border-radius:10px;color:#dbe4ee;line-height:1.55;margin:8px 0;padding:11px 14px}
+#out .guard{border-radius:12px;font-size:15px;line-height:1.65;margin-top:20px;padding:14px 16px}
+#out .badge{font-size:13px;margin:16px 8px 0 0;padding:5px 11px}
+#out .copy{margin-top:18px;padding:0 18px}
+.proof{color:#b7c2cf;font-size:15px;line-height:1.8;margin-top:30px}
+.proof a{text-underline-offset:3px}
+.small{background:#10151d;border:1px solid #26303d;border-radius:12px;color:#b7c2cf;font-size:14px;line-height:1.7;margin-top:22px;padding:14px 16px}
+@media (max-width:560px){
+  .wrap{padding:24px 14px 52px}
+  h1{font-size:32px}
+  .box{flex-direction:column}
+  .box input,.box button{width:100%}
+  #out{padding:18px}
+  #out .verdict{font-size:34px}
+  .v143-metrics{gap:8px}
+  .v143-tile{padding:10px}
+  .v143-tile-value{font-size:20px}
+}
+</style>"""
+
+_V143_SCRIPT = r"""<script>/*v143-readability*/(function(){
+if(window.__v143Readability)return;
+window.__v143Readability=true;
+try{
+  var params=new URLSearchParams(location.search);
+  if(params.get('mint')){
+    fetch('/tvibe-event?name=check_run',
+      {method:'POST',keepalive:true}).catch(function(){});
+  }
+}catch(e){}
+function ensureBack(){
+  if(document.querySelector('.v143-back'))return;
+  try{
+    if(!document.referrer)return;
+    if(new URL(document.referrer).origin!==location.origin)return;
+  }catch(e){return;}
+  var wrap=document.querySelector('.wrap');
+  var heading=wrap?wrap.querySelector('h1'):null;
+  if(!wrap||!heading)return;
+  var back=document.createElement('button');
+  back.type='button';
+  back.className='v143-back';
+  back.textContent='\u2190 Back';
+  back.onclick=function(){history.back();};
+  wrap.insertBefore(back,heading);
+}
+function tile(label,value,note){
+  var box=document.createElement('div');
+  box.className='v143-tile';
+  var l=document.createElement('div');
+  l.className='v143-tile-label'; l.textContent=label;
+  var v=document.createElement('div');
+  v.className='v143-tile-value'; v.textContent=value;
+  var n=document.createElement('div');
+  n.className='v143-tile-note'; n.textContent=note;
+  box.appendChild(l); box.appendChild(v); box.appendChild(n);
+  return box;
+}
+function enhance(){
+  var out=document.getElementById('out');
+  if(!out)return;
+  var verdict=out.querySelector('.verdict');
+  if(!verdict)return;
+  var tokenLine=verdict.nextElementSibling;
+  if(tokenLine
+     &&!tokenLine.classList.contains('v143-metrics')
+     &&!tokenLine.classList.contains('v143-action')){
+    tokenLine.classList.add('v143-token');
+  }else{
+    tokenLine=out.querySelector('.v143-token');
+  }
+  if(!out.querySelector('.v143-action')){
+    var label=(verdict.textContent||'').trim().toLowerCase();
+    var actions={
+      'ok':['Lower measured risk. Still not safe.','#00e5a0'],
+      'caution-low':['Lower caution. Unknowns remain.','#b8e986'],
+      'caution':['Mixed risk. Wait for a cleaner setup.','#ffd166'],
+      'caution-high':['High caution. Do not rush in.','#ffb020'],
+      'avoid':['Avoid. Do not buy.','#ff4d8d']
+    };
+    var chosen=actions[label];
+    if(chosen){
+      var action=document.createElement('div');
+      action.className='v143-action';
+      action.textContent=chosen[0];
+      action.style.borderLeftColor=chosen[1];
+      if(tokenLine&&tokenLine.parentNode===out){
+        out.insertBefore(action,tokenLine.nextSibling);
+      }else{
+        out.insertBefore(action,verdict.nextSibling);
+      }
+    }
+  }
+  var paragraphs=out.querySelectorAll('p');
+  for(var i=0;i<paragraphs.length;i++){
+    if(!paragraphs[i].classList.contains('meta')){
+      paragraphs[i].classList.add('v143-summary');
+      break;
+    }
+  }
+  out.querySelectorAll('p.meta').forEach(function(p){
+    p.classList.add('v143-heading');
+  });
+  out.querySelectorAll('.guard b').forEach(function(b){
+    if(/_v1\d\d/.test(b.textContent)){
+      b.textContent='Why this verdict:';
+    }
+  });
+  if(out.querySelector('.v143-metrics'))return;
+  var text=out.innerText||'';
+  var flag=text.match(/flag score\s+(\d+(?:\.\d+)?)\/100/i);
+  var segment=text.match(
+    /segment bad rate\s+(\d+(?:\.\d+)?)%\s*\(n=(\d+)\)/i);
+  var liquidity=text.match(/Liquidity\s+\$([\d,]+)/i);
+  if(!flag&&!segment&&!liquidity)return;
+  var grid=document.createElement('div');
+  grid.className='v143-metrics';
+  if(flag){
+    grid.appendChild(tile(
+      'Flag score',flag[1]+'/100','Flags only, not safety'));
+  }
+  if(segment){
+    grid.appendChild(tile(
+      'Segment bad rate',segment[1]+'%',
+      'Ended bad (n='+segment[2]+')'));
+  }
+  if(liquidity){
+    var amount=parseInt(liquidity[1].replace(/,/g,''),10);
+    grid.appendChild(tile(
+      'Liquidity','$'+liquidity[1],
+      amount<20000?'Thin pool':'Pool size'));
+  }
+  var anchor=out.querySelector('.v143-action')||tokenLine;
+  if(anchor&&anchor.parentNode===out){
+    out.insertBefore(grid,anchor.nextSibling);
+  }else{
+    out.insertBefore(grid,verdict.nextSibling);
+  }
+}
+var timer=null;
+function schedule(){
+  if(timer)clearTimeout(timer);
+  timer=setTimeout(function(){ensureBack();enhance();},60);
+}
+if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',schedule);
+}else{schedule();}
+new MutationObserver(schedule).observe(
+  document.documentElement,
+  {childList:true,subtree:true,characterData:true});
+})();</script>"""
+
+
+def _v143_patch_home(text):
+    if "v143-readability" in text:
+        return text
+    if "</head>" in text:
+        text = text.replace(
+            "</head>", _V143_STYLE + "</head>", 1)
+    else:
+        text = _V143_STYLE + text
+    if "</body>" in text:
+        text = text.replace(
+            "</body>", _V143_SCRIPT + "</body>", 1)
+    else:
+        text = text + _V143_SCRIPT
+    return text
+
+
+_v143_orig_install = install
+
+
+def install(app, g=None):
+    result = _v143_orig_install(app, g)
+    try:
+        from fastapi.responses import JSONResponse
+
+        class _V143ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") == "http" and method == "GET" \
+                        and path == "/v143-health":
+                    resp = JSONResponse(
+                        {"ok": True, "version": VERSION,
+                         "feature": "readability"})
+                    await resp(scope, receive, send)
+                    return
+                if scope.get("type") != "http" or method != "GET" \
+                        or path != "/home":
+                    await self.inner(scope, receive, send)
+                    return
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                status = start.get("status") if start else None
+                if status != 200 or not body:
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    text = body.decode("utf-8", errors="ignore")
+                    new_body = _v143_patch_home(text).encode("utf-8")
+                except Exception:
+                    new_body = body
+                headers = [
+                    (k, v) for k, v in
+                    (start.get("headers", []) if start else [])
+                    if k.lower() not in
+                    (b"content-length", b"content-encoding",
+                     b"etag")
+                ]
+                headers.append(
+                    (b"content-length",
+                     str(len(new_body)).encode()))
+                await send({"type": "http.response.start",
+                            "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body",
+                            "body": new_body})
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") \
+            if hasattr(app, "__dict__") else None
+        if outer_inner is not None \
+                and not isinstance(outer_inner, _V143ASGI):
+            app.inner = _V143ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V143ASGI)
+            mode = "middleware"
+        print("[v143] readability installed mode=" + mode)
+    except Exception as exc:
+        print("[v143] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
