@@ -9723,3 +9723,1040 @@ def install(app, g=None):
         print("[v143] install failed: " + type(exc).__name__
               + ": " + str(exc)[:160])
     return result
+# ============================================================
+# TVibe V146 APPEND PATCH - Share link + source tracking
+# Paste at END of outcome_v92.py, AFTER V143.
+# Requires safety_gate.py V145 as the outer wrapper.
+#
+# Evidence, AINN card 2026-12-31 20:30:
+# - /home?mint= share link and Copy summary already exist
+#   (V107), events already count (V117), but no event knows
+#   which tweet/reply sent the visitor. Distribution cannot
+#   be measured by source.
+# - Summary reads "AINN: CAUTION-LOW-LOW": two label layers
+#   rewrote ": CAUTION" in the same sentence.
+# - Root /?mint=... does not land on the canonical card.
+# - Shared links carry no verdict meta, so X/FB previews are
+#   generic.
+# Fix, presentation + measurement only, no scoring change:
+# 1) /s/{mint}?src=... share page with verdict meta from the
+#    latest snapshot, then redirect humans to
+#    /home?mint=...&src=... which auto-runs the check.
+# 2) Source tracking: /tvibe-event reads src from query or
+#    Referer, increments tvibe:events:src:* hashes, and
+#    /tvibe-events returns a sources breakdown. Base counters
+#    stay untouched, no double counting.
+# 3) Copy summary link becomes the /s/ share link with src;
+#    Copy share link + Share on X buttons on the card.
+# 4) Duplicate label text cleaned recursively on /omni and
+#    in the rendered card. Share snapshot label is capped
+#    through safety_gate.reason_for so meta never shows a
+#    better verdict than the gated card.
+# 5) /?mint=... and /pro|/simple preserve mint + src into
+#    /home.
+# Routes: /v146-health /v146-selftest /s/{mint}
+#         POST /tvibe-share-snapshot
+# ============================================================
+import html as _v146_html
+import json as _v146_json
+import re as _v146_re
+import threading as _v146_threading
+import time as _v146_time
+import urllib.parse as _v146_parse
+
+VERSION = "V146"
+_V146_BASE = "https://signal-api-24q4.onrender.com"
+_V146_EVENTS = ("landing_view", "check_run", "example_click",
+                "copy_summary", "pro_view", "share_x",
+                "share_copy")
+_V146_MINT_RE = _v146_re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
+_V146_RANK = {
+    "ok": 0, "pass": 0, "caution-low": 1, "caution": 2,
+    "review": 2, "unverified": 2, "unknown": 2,
+    "caution-high": 3, "avoid": 4, "sell": 4,
+    "avoid-hype": 5, "avoid-severe": 5,
+}
+_V146_SNAPSHOTS = {}
+_V146_TEXT_KEYS = (
+    "plain_english", "summary", "summary_text", "share_text",
+    "copy_text", "copy_summary", "tweet_text", "post_text",
+    "headline", "action_line", "verdict_line", "message",
+    "conclusion", "recommendation", "why", "reason",
+    "explanation",
+)
+
+_V146_STYLE = """<style>/*v146-share*/
+.v146-share{margin-top:18px;margin-left:8px;padding:0 16px}
+@media (max-width:560px){.v146-share{margin-left:0;margin-right:8px}}
+</style>"""
+
+_V146_SCRIPT = r"""<script>/*v146-share*/(function(){
+if(window.__v146Share)return;
+window.__v146Share=true;
+var params=new URLSearchParams(location.search);
+function cleanSrc(v){
+  v=String(v||'').toLowerCase().replace(/[^a-z0-9_.-]+/g,'_')
+    .replace(/^[._-]+|[._-]+$/g,'').slice(0,40);
+  return v||'';
+}
+var src=cleanSrc(params.get('src'));
+if(!src){
+  try{src=cleanSrc(sessionStorage.getItem('tvibe_src'));}catch(e){}
+}
+if(!src)src='direct';
+try{sessionStorage.setItem('tvibe_src',src);}catch(e){}
+function fire(name){
+  try{
+    fetch('/tvibe-event?name='+encodeURIComponent(name)
+      +'&src='+encodeURIComponent(src),
+      {method:'POST',keepalive:true}).catch(function(){});
+  }catch(e){}
+}
+function currentMint(){
+  var input=document.getElementById('mint');
+  var m=input?String(input.value||'').trim():'';
+  if(!m)m=String(params.get('mint')||'').trim();
+  return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)?m:'';
+}
+function shareSrc(kind){
+  if(src&&src!=='direct')return cleanSrc(src+'_'+kind)||kind;
+  return kind;
+}
+function shareUrl(kind){
+  var m=currentMint();
+  if(m)return location.origin+'/s/'+encodeURIComponent(m)
+    +'?src='+encodeURIComponent(shareSrc(kind));
+  return location.origin+'/home?src='
+    +encodeURIComponent(shareSrc(kind));
+}
+function cleanText(s){
+  return String(s||'')
+    .replace(/\b(CAUTION|AVOID|OK)(-(?:LOW|HIGH|HYPE|SEVERE))(?:\2)+\b/gi,'$1$2')
+    .replace(/\b(CAUTION|AVOID|OK)(-(?:LOW|HIGH|HYPE|SEVERE))-\1\2\b/gi,'$1$2');
+}
+function summaryWithLink(kind){
+  var text='';
+  try{text=String(lastSummary||'');}catch(e){}
+  text=cleanText(text);
+  var url=shareUrl(kind);
+  if(/https?:\/\/\S+\/(?:home|s\/)\S*/.test(text)){
+    text=text.replace(/https?:\/\/\S+\/(?:home|s\/)\S*/,url);
+  }else if(text){
+    text=text.replace(/\s+$/,'')+' '+url;
+  }else{
+    text='TVibe Solana token risk check. Measured, not promised. '+url;
+  }
+  return text;
+}
+if(typeof copySummary==='function'&&!copySummary.__v146){
+  var origCopy=copySummary;
+  var wrapped=function(){
+    try{lastSummary=summaryWithLink('share_copy');}catch(e){}
+    return origCopy();
+  };
+  wrapped.__v146=true;
+  copySummary=wrapped;
+}
+var snapshotSent={};
+function sendSnapshot(out,verdictEl){
+  var mint=currentMint();
+  if(!mint||!verdictEl)return;
+  var label=cleanText(verdictEl.textContent||'').trim().toUpperCase();
+  if(!label)return;
+  var key=mint+':'+label;
+  if(snapshotSent[key])return;
+  snapshotSent[key]=true;
+  var text=out.innerText||'';
+  var tokenLine=verdictEl.nextElementSibling;
+  var symbol='';
+  if(tokenLine){
+    symbol=String(tokenLine.textContent||'').split(' - ')[0].trim();
+  }
+  var flag=text.match(/flag score\s+(\d+(?:\.\d+)?)\/100/i);
+  var segment=text.match(/segment bad rate[\s\S]{0,60}?(\d+(?:\.\d+)?)%[\s\S]{0,40}?\(n=(\d+)\)/i);
+  var liq=text.match(/Liquidity\s+\$([\d,]+)/i);
+  try{
+    fetch('/tvibe-share-snapshot',{
+      method:'POST',keepalive:true,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        mint:mint,symbol:symbol,label:label,
+        flag_score:flag?Number(flag[1]):null,
+        segment_bad_rate_pct:segment?Number(segment[1]):null,
+        segment_n:segment?Number(segment[2]):null,
+        liquidity_usd:liq?Number(liq[1].replace(/,/g,'')):null
+      })
+    }).catch(function(){});
+  }catch(e){}
+}
+function updateMeta(out,verdictEl){
+  if(!verdictEl)return;
+  var label=cleanText(verdictEl.textContent||'').trim().toUpperCase();
+  var tokenLine=verdictEl.nextElementSibling;
+  var symbol=tokenLine
+    ?String(tokenLine.textContent||'').split(' - ')[0].trim():'';
+  if(label){
+    var nextTitle=(symbol?symbol+' ':'')+label+' | TVibe Signal';
+    if(document.title!==nextTitle)document.title=nextTitle;
+  }
+}
+function addButtons(out){
+  var copyBtn=out.querySelector('button.copy');
+  if(!copyBtn||out.querySelector('.v146-share'))return;
+  var linkBtn=document.createElement('button');
+  linkBtn.type='button';
+  linkBtn.className='copy v146-share';
+  linkBtn.textContent='Copy share link';
+  linkBtn.onclick=function(){
+    var url=shareUrl('share_copy');
+    if(navigator.clipboard)navigator.clipboard.writeText(url);
+    fire('share_copy');
+    linkBtn.textContent='Link copied';
+    setTimeout(function(){linkBtn.textContent='Copy share link';},1500);
+  };
+  var xBtn=document.createElement('button');
+  xBtn.type='button';
+  xBtn.className='copy v146-share';
+  xBtn.textContent='Share on X';
+  xBtn.onclick=function(){
+    fire('share_x');
+    var text=summaryWithLink('share_x');
+    window.open('https://x.com/intent/tweet?text='
+      +encodeURIComponent(text),'_blank');
+  };
+  copyBtn.parentNode.insertBefore(linkBtn,copyBtn.nextSibling);
+  copyBtn.parentNode.insertBefore(xBtn,linkBtn.nextSibling);
+}
+function enhance(){
+  var out=document.getElementById('out');
+  if(!out)return;
+  try{
+    var walker=document.createTreeWalker(out,NodeFilter.SHOW_TEXT);
+    var nodes=[];
+    while(walker.nextNode())nodes.push(walker.currentNode);
+    nodes.forEach(function(node){
+      var next=cleanText(node.nodeValue);
+      if(next!==node.nodeValue)node.nodeValue=next;
+    });
+  }catch(e){}
+  var verdictEl=out.querySelector('.verdict');
+  if(verdictEl){
+    addButtons(out);
+    updateMeta(out,verdictEl);
+    sendSnapshot(out,verdictEl);
+  }
+}
+var timer=null;
+function schedule(){
+  if(timer)clearTimeout(timer);
+  timer=setTimeout(enhance,80);
+}
+if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',schedule);
+}else{schedule();}
+new MutationObserver(schedule).observe(
+  document.documentElement,
+  {childList:true,subtree:true,characterData:true});
+})();</script>"""
+
+
+def _v146_clean_src(value):
+    src = _v146_re.sub(r"[^a-z0-9_.-]+", "_",
+                       str(value or "").strip().lower())
+    src = src.strip("._-")[:40].strip("._-")
+    return src or "direct"
+
+
+def _v146_valid_mint(value):
+    mint = str(value or "").strip()
+    return mint if _V146_MINT_RE.fullmatch(mint) else ""
+
+
+def _v146_clean_label_text(text):
+    if not isinstance(text, str):
+        return text
+    new = _v146_re.sub(
+        r"\b(CAUTION|AVOID|OK)(-(?:LOW|HIGH|HYPE|SEVERE))"
+        r"(?:\2)+\b", r"\1\2", text, flags=_v146_re.IGNORECASE)
+    new = _v146_re.sub(
+        r"\b(CAUTION|AVOID|OK)(-(?:LOW|HIGH|HYPE|SEVERE))"
+        r"-\1\2\b", r"\1\2", new, flags=_v146_re.IGNORECASE)
+    return new
+
+
+def _v146_sync_label_prefix(text, label):
+    if not isinstance(text, str) or not label:
+        return text
+    return _v146_re.sub(
+        r"^([^:]{1,40}:)\s*(?:CAUTION-HIGH|CAUTION-LOW|CAUTION|"
+        r"AVOID-HYPE|AVOID-SEVERE|AVOID|OK|UNVERIFIED|UNKNOWN)"
+        r"(?:-(?:LOW|HIGH|HYPE|SEVERE))*\b",
+        r"\1 " + str(label).upper(), text, count=1,
+        flags=_v146_re.IGNORECASE)
+
+
+def _v146_clean_recursive(obj, label=None, depth=0):
+    if depth > 6:
+        return False
+    changed = False
+    if isinstance(obj, dict):
+        for key, value in list(obj.items()):
+            if isinstance(value, str) and key in _V146_TEXT_KEYS:
+                new = _v146_clean_label_text(value)
+                if key in ("plain_english", "summary"):
+                    new = _v146_sync_label_prefix(new, label)
+                if new != value:
+                    obj[key] = new
+                    changed = True
+            elif isinstance(value, (dict, list)):
+                if _v146_clean_recursive(value, label, depth + 1):
+                    changed = True
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                if _v146_clean_recursive(item, label, depth + 1):
+                    changed = True
+    return changed
+
+
+def _v146_label_of(data):
+    if not isinstance(data, dict):
+        return ""
+    label = (data.get("display_label")
+             or data.get("canonical_verdict")
+             or data.get("verdict") or "")
+    return str(label).strip().lower().replace("_", "-")
+
+
+def _v146_cap_label(label, reason):
+    label = str(label or "").strip().lower().replace("_", "-")
+    if not reason:
+        return label
+    try:
+        target = int(reason[1])
+    except Exception:
+        return label
+    rank = _V146_RANK.get(label)
+    if rank is None or rank >= target:
+        return label
+    return "avoid" if target >= 4 else "caution"
+
+
+def _v146_gated_label(mint, label):
+    # Only ok / caution-low can be capped upward; skip the
+    # authority lookup for labels already at caution or worse.
+    if _V146_RANK.get(label, 2) >= 2 or not mint:
+        return label
+    try:
+        import safety_gate
+        return _v146_cap_label(label, safety_gate.reason_for(mint))
+    except Exception:
+        return label
+
+
+def _v146_num(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.replace(",", "").replace("$", ""))
+        except Exception:
+            return None
+    return None
+
+
+def _v146_segment_of(data):
+    display = data.get("display") \
+        if isinstance(data.get("display"), dict) else {}
+    rate = _v146_num(display.get("segment_bad_rate_pct"))
+    n = display.get("segment_n")
+    if rate is not None:
+        return rate, int(n) if _v146_num(n) is not None else None
+    label = data.get("label_applied") \
+        if isinstance(data.get("label_applied"), dict) else {}
+    evidence = str(label.get("evidence") or "")
+    found = _v146_re.search(r"ended bad\s+(\d+(?:\.\d+)?)%", evidence)
+    found_n = _v146_re.search(r"\(n=(\d+)\)", evidence)
+    if found:
+        return (float(found.group(1)),
+                int(found_n.group(1)) if found_n else None)
+    return None, None
+
+
+def _v146_snapshot_from_omni(data, mint):
+    label = _v146_gated_label(mint, _v146_label_of(data))
+    rate, n = _v146_segment_of(data)
+    symbol = str(data.get("token") or data.get("symbol")
+                 or data.get("name") or "").strip()[:24]
+    return {
+        "mint": mint,
+        "symbol": symbol,
+        "label": label.upper(),
+        "flag_score": _v146_num(data.get("risk_score")),
+        "segment_bad_rate_pct": rate,
+        "segment_n": n,
+        "liquidity_usd": _v146_num(data.get("liquidity_usd")),
+        "ts": int(_v146_time.time()),
+        "source": "omni_v146",
+    }
+# ===== V146 PART 1/3 END - paste PART 2 right below =====
+# ===== V146 PART 2/3 START - paste below PART 1 =====
+def _v146_clean_snapshot(payload, cap=True):
+    if not isinstance(payload, dict):
+        return None
+    mint = _v146_valid_mint(payload.get("mint"))
+    label = str(payload.get("label") or "").strip().lower() \
+        .replace("_", "-")
+    label = _v146_clean_label_text(label.upper()).lower()
+    if not mint or label not in _V146_RANK:
+        return None
+    if cap:
+        # Unauthenticated endpoint: never store a label better
+        # than the safety gate allows for this mint.
+        label = _v146_gated_label(mint, label)
+    symbol = _v146_re.sub(r"[^A-Za-z0-9 $._-]", "",
+                          str(payload.get("symbol") or ""))[:24].strip()
+    flag = _v146_num(payload.get("flag_score"))
+    rate = _v146_num(payload.get("segment_bad_rate_pct"))
+    n = _v146_num(payload.get("segment_n"))
+    liq = _v146_num(payload.get("liquidity_usd"))
+    return {
+        "mint": mint,
+        "symbol": symbol,
+        "label": label.upper(),
+        "flag_score": max(0.0, min(100.0, flag))
+        if flag is not None else None,
+        "segment_bad_rate_pct": max(0.0, min(100.0, rate))
+        if rate is not None else None,
+        "segment_n": int(n) if n is not None and n >= 0 else None,
+        "liquidity_usd": liq if liq is not None and liq >= 0 else None,
+        "ts": int(_v146_time.time()),
+        "source": "card_v146",
+    }
+
+
+def _v146_upstash_cmd(cmd):
+    fn = globals().get("_v123_upstash_cmd")
+    if callable(fn):
+        try:
+            return fn(cmd)
+        except Exception:
+            return None
+    return None
+
+
+def _v146_store_snapshot(snapshot):
+    if not snapshot or not snapshot.get("mint"):
+        return
+    merged = dict(_V146_SNAPSHOTS.get(snapshot["mint"]) or {})
+    for key, value in snapshot.items():
+        if value is not None and value != "":
+            merged[key] = value
+    snapshot = merged
+    _V146_SNAPSHOTS[snapshot["mint"]] = dict(snapshot)
+    while len(_V146_SNAPSHOTS) > 500:
+        _V146_SNAPSHOTS.pop(next(iter(_V146_SNAPSHOTS)), None)
+
+    def _run():
+        _v146_upstash_cmd([
+            "SET", "tvibe:share:" + snapshot["mint"],
+            _v146_json.dumps(snapshot), "EX", 7 * 86400])
+
+    _v146_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v146_load_snapshot(mint):
+    hit = _V146_SNAPSHOTS.get(mint)
+    if hit:
+        return dict(hit)
+    raw = _v146_upstash_cmd(["GET", "tvibe:share:" + mint])
+    if isinstance(raw, str) and raw:
+        try:
+            data = _v146_json.loads(raw)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            _V146_SNAPSHOTS[mint] = data
+            return dict(data)
+    return None
+
+
+def _v146_share_url(mint, src, base=_V146_BASE):
+    return (base.rstrip("/") + "/s/"
+            + _v146_parse.quote(mint)
+            + "?src=" + _v146_parse.quote(_v146_clean_src(src)))
+
+
+def _v146_home_url(mint, src, base=_V146_BASE):
+    return (base.rstrip("/") + "/home?mint="
+            + _v146_parse.quote(mint)
+            + "&src=" + _v146_parse.quote(_v146_clean_src(src)))
+
+
+def _v146_copy_text(snapshot, share_url):
+    symbol = snapshot.get("symbol") or "Token"
+    label = snapshot.get("label") or "CHECK"
+    parts = [symbol + ": " + label + "."]
+    flag = snapshot.get("flag_score")
+    if flag is not None:
+        parts.append("Flag score "
+                     + str(int(round(flag))) + "/100.")
+    rate = snapshot.get("segment_bad_rate_pct")
+    if rate is not None:
+        seg = "Segment bad rate " + str(rate) + "%"
+        if snapshot.get("segment_n"):
+            seg += " (n=" + str(snapshot["segment_n"]) + ")"
+        parts.append(seg + ".")
+    parts.append("Measured, not promised.")
+    parts.append(share_url)
+    return " ".join(parts)
+
+
+def _v146_today_key():
+    return _v146_time.strftime(
+        "%Y%m%d", _v146_time.gmtime(_v146_time.time() + 7 * 3600))
+
+
+def _v146_source_field(src, event):
+    return _v146_clean_src(src) + ":" + event
+
+
+def _v146_increment_source(src, event):
+    def _run():
+        field = _v146_source_field(src, event)
+        for key in ("tvibe:events:src:total",
+                    "tvibe:events:src:" + _v146_today_key()):
+            _v146_upstash_cmd(["HINCRBY", key, field, 1])
+
+    _v146_threading.Thread(target=_run, daemon=True).start()
+
+
+def _v146_read_hash(key):
+    raw = _v146_upstash_cmd(["HGETALL", key])
+    out = {}
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, list):
+        items = [(raw[i], raw[i + 1])
+                 for i in range(0, len(raw) - 1, 2)]
+    else:
+        items = []
+    for name, value in items:
+        try:
+            out[str(name)] = int(value)
+        except Exception:
+            out[str(name)] = value
+    return out
+
+
+def _v146_sources_report():
+    today = _v146_read_hash(
+        "tvibe:events:src:" + _v146_today_key())
+    total = _v146_read_hash("tvibe:events:src:total")
+
+    def _by_source(flat):
+        grouped = {}
+        for field, count in flat.items():
+            if ":" not in field or not isinstance(count, int):
+                continue
+            src, event = field.rsplit(":", 1)
+            grouped.setdefault(src, {})[event] = count
+        return grouped
+
+    return {
+        "today": today,
+        "total": total,
+        "by_source_today": _by_source(today),
+        "by_source_total": _by_source(total),
+        "note": "Source counts start at V146 deploy. "
+                "src comes from ?src= or the page Referer.",
+    }
+
+
+def _v146_base_from_scope(scope):
+    headers = {}
+    for name, value in scope.get("headers") or []:
+        headers[name.lower()] = value.decode(errors="ignore")
+    host = (headers.get(b"host") or "").strip()
+    if not host:
+        return _V146_BASE
+    proto = (headers.get(b"x-forwarded-proto") or "https") \
+        .split(",")[0].strip() or "https"
+    return proto + "://" + host
+
+
+def _v146_is_encoded(start):
+    for name, value in (start.get("headers", []) if start else []):
+        if name.lower() == b"content-encoding":
+            enc = value.decode(errors="ignore").strip().lower()
+            return bool(enc) and enc != "identity"
+    return False
+
+
+def _v146_query(scope):
+    qs = (scope.get("query_string") or b"").decode(errors="ignore")
+    return _v146_parse.parse_qs(qs)
+
+
+def _v146_src_from_scope(scope, query=None):
+    query = query if query is not None else _v146_query(scope)
+    src = (query.get("src") or [""])[0]
+    if src:
+        return _v146_clean_src(src)
+    for name, value in scope.get("headers") or []:
+        if name.lower() == b"referer":
+            try:
+                ref = _v146_parse.urlparse(
+                    value.decode(errors="ignore"))
+                ref_q = _v146_parse.parse_qs(ref.query)
+                return _v146_clean_src(
+                    (ref_q.get("src") or [""])[0])
+            except Exception:
+                break
+    return "direct"
+
+
+def _v146_meta_tags(title, description, url):
+    t = _v146_html.escape(title, quote=True)
+    d = _v146_html.escape(description, quote=True)
+    u = _v146_html.escape(url, quote=True)
+    return (
+        '<meta property="og:type" content="website">'
+        '<meta property="og:site_name" content="TVibe Signal">'
+        '<meta property="og:title" content="' + t + '">'
+        '<meta property="og:description" content="' + d + '">'
+        '<meta property="og:url" content="' + u + '">'
+        '<meta name="twitter:card" content="summary">'
+        '<meta name="twitter:title" content="' + t + '">'
+        '<meta name="twitter:description" content="' + d + '">'
+        '<link rel="canonical" href="' + u + '">'
+    )
+
+
+def _v146_patch_home(text, scope):
+    if "v146-share" in text:
+        return text
+    query = _v146_query(scope)
+    mint = _v146_valid_mint((query.get("mint") or [""])[0])
+    src = _v146_src_from_scope(scope, query)
+    base = _v146_base_from_scope(scope)
+    if mint:
+        title = "Solana token risk check | TVibe Signal"
+        desc = ("Measured risk verdict for mint "
+                + mint[:6] + "..." + mint[-4:]
+                + ". Flag score, segment bad rate and unknowns, "
+                "backed by resolved 24h+ outcomes. "
+                "No verdict makes a token safe.")
+        url = _v146_share_url(mint, src, base)
+    else:
+        title = "TVibe Signal - Solana token risk check"
+        desc = ("Paste a Solana mint. Get a measured risk "
+                "verdict backed by resolved 24h+ outcomes, "
+                "not vibes.")
+        url = base.rstrip("/") + "/home?src=" \
+            + _v146_parse.quote(src)
+    if "</head>" in text:
+        text = text.replace(
+            "</head>",
+            _v146_meta_tags(title, desc, url)
+            + _V146_STYLE + "</head>", 1)
+    else:
+        text = _V146_STYLE + text
+    if "</body>" in text:
+        text = text.replace(
+            "</body>", _V146_SCRIPT + "</body>", 1)
+    else:
+        text = text + _V146_SCRIPT
+    return text
+
+
+def _v146_share_page(mint, src, base):
+    snapshot = _v146_load_snapshot(mint)
+    home = _v146_home_url(mint, src, base)
+    share = _v146_share_url(mint, src, base)
+    if snapshot and snapshot.get("label"):
+        symbol = snapshot.get("symbol") or "Token"
+        label = _v146_clean_label_text(
+            str(snapshot["label"]).upper())
+        # Re-cap at read: stored meta must never beat the gate.
+        label = _v146_gated_label(mint, label.lower()).upper()
+        title = symbol + " " + label + " | TVibe Signal"
+        desc = _v146_copy_text(
+            dict(snapshot, label=label), share)
+        desc = desc.replace(" " + share, "")
+        desc += " No verdict makes a token safe."
+    else:
+        title = "Solana token risk check | TVibe Signal"
+        desc = ("Measured risk verdict for mint "
+                + mint[:6] + "..." + mint[-4:]
+                + ". Flag score, segment bad rate and unknowns. "
+                "No verdict makes a token safe.")
+    t = _v146_html.escape(title)
+    d = _v146_html.escape(desc)
+    h = _v146_html.escape(home, quote=True)
+    return (
+        "<!doctype html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,"
+        "initial-scale=1\">"
+        "<title>" + t + "</title>"
+        "<meta name=\"description\" content=\""
+        + _v146_html.escape(desc, quote=True) + "\">"
+        + _v146_meta_tags(title, desc, share)
+        + "<meta http-equiv=\"refresh\" content=\"0;url="
+        + h + "\">"
+        "<style>body{background:#07090d;color:#e8ecf1;"
+        "font-family:system-ui,sans-serif;padding:32px}"
+        "a{color:#00cfff}</style></head><body>"
+        "<h1>" + t + "</h1><p>" + d + "</p>"
+        "<p><a href=\"" + h + "\">Open the full verdict</a></p>"
+        "<script>location.replace("
+        + _v146_json.dumps(home) + ");</script>"
+        "</body></html>"
+    )
+
+# ===== V146 PART 2/3 END - paste PART 3 right below =====
+# ===== V146 PART 3/3 START - paste below PART 2 =====
+def _v146_apply_omni(data, scope):
+    if not isinstance(data, dict):
+        return data
+    query = _v146_query(scope)
+    mint = _v146_valid_mint(
+        (query.get("mint") or [""])[0] or data.get("mint"))
+    label = _v146_label_of(data)
+    _v146_clean_recursive(data, label)
+    if mint and label:
+        src = _v146_src_from_scope(scope, query)
+        if src == "direct":
+            src = "api"
+        base = _v146_base_from_scope(scope)
+        snapshot = _v146_snapshot_from_omni(data, mint)
+        _v146_store_snapshot(snapshot)
+        share = _v146_share_url(mint, src, base)
+        data["share"] = {
+            "url": share,
+            "home_url": _v146_home_url(mint, src, base),
+            "src": src,
+            "label": snapshot["label"],
+            "copy_text": _v146_copy_text(snapshot, share),
+        }
+    data["share_v146"] = {
+        "duplicate_label_cleaned": True,
+        "source_tracking": True,
+    }
+    return data
+
+
+def _v146_selftest():
+    cases = []
+
+    ok = _v146_clean_src("X AINN!!") == "x_ainn"
+    cases.append({"case": "src_sanitize", "pass": bool(ok)})
+
+    body = {"plain_english":
+            "AINN: CAUTION-LOW-LOW (data fields complete; "
+            "unknowns remain)."}
+    _v146_clean_recursive(body, "caution-low")
+    ok = body["plain_english"].startswith("AINN: CAUTION-LOW (")
+    ok = ok and "LOW-LOW" not in body["plain_english"]
+    cases.append({"case": "duplicate_label_cleaned",
+                  "pass": bool(ok)})
+
+    ok = _v146_cap_label(
+        "ok", ("mint_authority_active", 2, "x")) == "caution"
+    ok = ok and _v146_cap_label(
+        "caution-low",
+        ("permanent_delegate", 4, "x")) == "avoid"
+    ok = ok and _v146_cap_label("caution-high", None) \
+        == "caution-high"
+    cases.append({"case": "share_label_capped", "pass": bool(ok)})
+
+    mint = "kYviW4zcJdkZ4ChbCurxr1aZPKCtSgWwLgqceqjpump"
+    ok = _v146_share_url(mint, "x_ainn") == (
+        _V146_BASE + "/s/" + mint + "?src=x_ainn")
+    ok = ok and _v146_home_url(mint, "x_ainn") == (
+        _V146_BASE + "/home?mint=" + mint + "&src=x_ainn")
+    cases.append({"case": "share_and_home_urls",
+                  "pass": bool(ok)})
+
+    ok = _v146_source_field("X AINN", "check_run") \
+        == "x_ainn:check_run"
+    cases.append({"case": "source_field", "pass": bool(ok)})
+
+    snap = _v146_clean_snapshot({
+        "mint": mint, "symbol": "AINN",
+        "label": "CAUTION-LOW-LOW", "flag_score": 5,
+        "segment_bad_rate_pct": 19.6, "segment_n": 92,
+        "liquidity_usd": 103313}, cap=False)
+    ok = bool(snap) and snap["label"] == "CAUTION-LOW"
+    ok = ok and "CAUTION-LOW-LOW" not in _v146_copy_text(
+        snap, _v146_share_url(mint, "x_ainn"))
+    cases.append({"case": "snapshot_and_copy_text",
+                  "pass": bool(ok)})
+
+    return {"ok": all(c["pass"] for c in cases),
+            "version": VERSION, "selftest": True,
+            "pass": all(c["pass"] for c in cases),
+            "cases": cases}
+
+
+_v146_orig_install = install
+
+
+def install(app, g=None):
+    result = _v146_orig_install(app, g)
+    try:
+        from fastapi.responses import (
+            HTMLResponse, JSONResponse, RedirectResponse)
+
+        class _V146ASGI:
+            def __init__(self, inner_app):
+                self.inner = inner_app
+                self.app = inner_app
+
+            async def _capture(self, scope, receive):
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+
+                await self.inner(scope, receive, capture)
+                start = None
+                body = b""
+                for m in messages:
+                    if m.get("type") == "http.response.start":
+                        start = m
+                    elif m.get("type") == "http.response.body":
+                        body += m.get("body") or b""
+                return messages, start, body
+
+            async def _send_body(self, send, start, body):
+                status = start.get("status") if start else 200
+                headers = [
+                    (k, v) for k, v in
+                    (start.get("headers", []) if start else [])
+                    if k.lower() not in
+                    (b"content-length", b"content-encoding",
+                     b"etag")
+                ]
+                headers.append(
+                    (b"content-length",
+                     str(len(body)).encode()))
+                await send({"type": "http.response.start",
+                            "status": status,
+                            "headers": headers})
+                await send({"type": "http.response.body",
+                            "body": body})
+
+            async def _body_json(self, receive):
+                body = b""
+                while True:
+                    message = await receive()
+                    if message.get("type") == "http.request":
+                        body += message.get("body") or b""
+                        if not message.get("more_body"):
+                            break
+                    elif message.get("type") == "http.disconnect":
+                        break
+                try:
+                    data = _v146_json.loads(
+                        body.decode(errors="ignore"))
+                    return data if isinstance(data, dict) else {}
+                except Exception:
+                    return {}
+
+            async def __call__(self, scope, receive, send):
+                path = (scope.get("path") or "").rstrip("/") or "/"
+                method = scope.get("method")
+                if scope.get("type") != "http":
+                    await self.inner(scope, receive, send)
+                    return
+
+                if method == "GET" and path == "/v146-health":
+                    try:
+                        import safety_gate
+                        gate = getattr(
+                            safety_gate, "VERSION", "unknown")
+                    except Exception:
+                        gate = None
+                    resp = JSONResponse({
+                        "ok": True, "version": VERSION,
+                        "feature": "share-link+source-tracking",
+                        "safety_gate": gate,
+                        "routes": ["/s/{mint}", "/v146-selftest",
+                                   "/tvibe-events sources"]})
+                    await resp(scope, receive, send)
+                    return
+
+                if method == "GET" and path == "/v146-selftest":
+                    resp = JSONResponse(_v146_selftest())
+                    await resp(scope, receive, send)
+                    return
+
+                if method == "GET" and path.startswith("/s/"):
+                    mint = _v146_valid_mint(
+                        _v146_parse.unquote(path[3:]))
+                    if not mint:
+                        resp = JSONResponse(
+                            {"ok": False, "error": "invalid_mint"},
+                            status_code=400)
+                        await resp(scope, receive, send)
+                        return
+                    import asyncio as _asyncio
+                    src = _v146_src_from_scope(scope)
+                    base = _v146_base_from_scope(scope)
+                    page = await _asyncio.to_thread(
+                        _v146_share_page, mint, src, base)
+                    resp = HTMLResponse(
+                        page,
+                        headers={"cache-control": "no-store"})
+                    await resp(scope, receive, send)
+                    return
+
+                if method == "POST" \
+                        and path == "/tvibe-share-snapshot":
+                    payload = await self._body_json(receive)
+                    import asyncio as _asyncio
+                    snapshot = await _asyncio.to_thread(
+                        _v146_clean_snapshot, payload)
+                    if not snapshot:
+                        resp = JSONResponse(
+                            {"ok": False,
+                             "error": "invalid_snapshot"},
+                            status_code=400)
+                        await resp(scope, receive, send)
+                        return
+                    _v146_store_snapshot(snapshot)
+                    resp = JSONResponse({"ok": True})
+                    await resp(scope, receive, send)
+                    return
+
+                if method == "GET" and path in ("/", "/pro",
+                                                "/simple"):
+                    query = _v146_query(scope)
+                    mint = _v146_valid_mint(
+                        (query.get("mint") or [""])[0])
+                    if mint or path in ("/pro", "/simple"):
+                        src = _v146_src_from_scope(scope, query)
+                        target = "/home"
+                        params = []
+                        if mint:
+                            params.append(
+                                "mint=" + _v146_parse.quote(mint))
+                        if src != "direct":
+                            params.append(
+                                "src=" + _v146_parse.quote(src))
+                        if params:
+                            target += "?" + "&".join(params)
+                        resp = RedirectResponse(
+                            target, status_code=302)
+                        await resp(scope, receive, send)
+                        return
+
+                if method == "POST" and path == "/tvibe-event":
+                    query = _v146_query(scope)
+                    name = (query.get("name") or [""])[0]
+                    if name in ("share_copy", "share_x"):
+                        src = _v146_src_from_scope(scope, query)
+                        _v146_increment_source(src, name)
+                        fn = globals().get("_v117_increment")
+                        if callable(fn):
+                            try:
+                                fn(name)
+                            except Exception:
+                                pass
+                        resp = JSONResponse({
+                            "ok": True, "counted": name,
+                            "src": src})
+                        await resp(scope, receive, send)
+                        return
+                    if name in _V146_EVENTS:
+                        src = _v146_src_from_scope(scope, query)
+                        messages, start, body = \
+                            await self._capture(scope, receive)
+                        status = start.get("status") \
+                            if start else None
+                        if status == 200:
+                            _v146_increment_source(src, name)
+                        for m in messages:
+                            await send(m)
+                        return
+                    await self.inner(scope, receive, send)
+                    return
+
+                if method == "GET" and path == "/tvibe-events":
+                    messages, start, body = await self._capture(
+                        scope, receive)
+                    status = start.get("status") if start else None
+                    if status != 200 or not body \
+                            or _v146_is_encoded(start):
+                        for m in messages:
+                            await send(m)
+                        return
+                    try:
+                        import asyncio as _asyncio
+                        data = _v146_json.loads(
+                            body.decode(errors="ignore"))
+                        if isinstance(data, dict):
+                            data["version"] = VERSION
+                            data["sources"] = \
+                                await _asyncio.to_thread(
+                                    _v146_sources_report)
+                            body = _v146_json.dumps(data).encode()
+                    except Exception:
+                        pass
+                    await self._send_body(send, start, body)
+                    return
+
+                if method != "GET" \
+                        or path not in ("/home", "/omni"):
+                    await self.inner(scope, receive, send)
+                    return
+
+                messages, start, body = await self._capture(
+                    scope, receive)
+                status = start.get("status") if start else None
+                if status != 200 or not body \
+                        or _v146_is_encoded(start):
+                    for m in messages:
+                        await send(m)
+                    return
+                new_body = body
+                try:
+                    if path == "/home":
+                        text = body.decode(
+                            "utf-8", errors="ignore")
+                        new_body = _v146_patch_home(
+                            text, scope).encode("utf-8")
+                    else:
+                        import asyncio as _asyncio
+                        data = _v146_json.loads(
+                            body.decode(errors="ignore"))
+                        if isinstance(data, dict):
+                            data = await _asyncio.to_thread(
+                                _v146_apply_omni, data, scope)
+                            new_body = _v146_json.dumps(
+                                data).encode()
+                except Exception:
+                    new_body = body
+                await self._send_body(send, start, new_body)
+
+        mode = "none"
+        outer_inner = vars(app).get("inner") \
+            if hasattr(app, "__dict__") else None
+        if outer_inner is not None \
+                and not isinstance(outer_inner, _V146ASGI):
+            app.inner = _V146ASGI(outer_inner)
+            mode = "wrapper-inner"
+        elif hasattr(app, "add_middleware"):
+            app.add_middleware(_V146ASGI)
+            mode = "middleware"
+        print("[v146] share link + source tracking installed "
+              "mode=" + mode)
+    except Exception as exc:
+        print("[v146] install failed: " + type(exc).__name__
+              + ": " + str(exc)[:160])
+    return result
+# ===== V146 PART 3/3 END =====
