@@ -9844,7 +9844,7 @@ def _remap_verdict_score35(result: dict) -> dict:
             if s2 > 0 and (result.get("risk_score") is not None):
                 # keep max of engine score and recomputed so we don't under-rank
                 try:
-                    result["risk_score"] = max(float(result.get("risk_score") or 0), float(s2))
+                    result["flag_weight_score"] = float(s2)  # shown apart: risk_score stays the one the verdict used
                 except Exception:
                     pass
     except Exception:

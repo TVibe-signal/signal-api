@@ -3039,6 +3039,11 @@ try:
 except Exception as e:
     print("[v92] install failed", e)
 try:
+    import label_fix
+    label_fix.install(g)
+except Exception as _e_lf:
+    print(f"[label_fix] NOT installed: {_e_lf}")
+try:
     import safety_gate
     app = safety_gate.wrap(app)
     g["app"] = app
