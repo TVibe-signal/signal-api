@@ -227,7 +227,7 @@ _P96_TASKS = set()
 _P96_HEALTH = {"data": {}, "ts": 0.0}
 
 
-def wilson(k, n, z=1.96):
+def wilson_pct(k, n, z=1.96):
     k, n = int(k or 0), int(n or 0)
     if n <= 0:
         return None
@@ -353,8 +353,8 @@ async def stats_shadow_avoid_v2(request: Request):
     def block(t, f):
         n = t + f
         return {"flagged": n, "tp": t, "fp": f,
-                "precision_pct": _pct(t, n), "precision_ci95": wilson(t, n),
-                "recall_pct": _pct(t, bad), "recall_ci95": wilson(t, bad)}
+                "precision_pct": _pct(t, n), "precision_ci95": wilson_pct(t, n),
+                "recall_pct": _pct(t, bad), "recall_ci95": wilson_pct(t, bad)}
 
     shadow, live = block(g("tp"), g("fp")), block(g("live_tp"), g("live_fp"))
     base = _pct(bad, judged)
@@ -369,7 +369,7 @@ async def stats_shadow_avoid_v2(request: Request):
             ready.append(nm)
     return {
         "version": VERSION, "emitted": g("emitted"), "judged": judged, "bad": bad,
-        "base_rate_pct": base, "base_rate_ci95": wilson(bad, judged),
+        "base_rate_pct": base, "base_rate_ci95": wilson_pct(bad, judged),
         "shadow": shadow, "live": live,
         "gain_vs_live": {"extra_bad_caught": g("gain_tp"), "extra_false_alarms": g("gain_fp")},
         "rules": rules, "promote_candidates": ready, "ready": judged >= 30,
@@ -578,7 +578,7 @@ def _base_rate(o):
     j, b = int(a.get("judged") or 0), int(a.get("bad_outcomes") or 0)
     if not j:
         return None
-    r = {"judged": j, "bad": b, "bad_outcome_rate_pct": _pct(b, j), "ci95_pct": wilson(b, j),
+    r = {"judged": j, "bad": b, "bad_outcome_rate_pct": _pct(b, j), "ci95_pct": wilson_pct(b, j),
          "note": "A random token is already 'bad' this often: read precision as lift over this rate."}
     for v in (o.get("by_verdict") or {}).values():
         full = (v or {}).get("full") or {}
@@ -599,7 +599,7 @@ def _rule_table(o, base):
         n, rate = int(av.get("n") or 0), av.get("bad_outcome_rate_pct")
         if not n or rate is None:
             continue
-        ci = wilson(round(rate * n / 100.0), n)
+        ci = wilson_pct(round(rate * n / 100.0), n)
         ok = r.get("ok") or {}
         row = {"avoid_n": n, "precision_pct": rate, "precision_ci95_pct": ci,
                "recall_pct": r.get("avoid_recall_pct"),
@@ -904,7 +904,7 @@ def _p99_build(st):
             lo, hi = bk[i][0], bk[i][1]
             table.append({"bucket": f"{lo}-{hi}", "range": rng, "lo": lo, "hi": hi,
                           "p_bad_24h_pct": round(100.0 * k / n, 1),
-                          "ci95_pct": wilson(k, n), "n": n, "pooled": len(idx) > 1})
+                          "ci95_pct": wilson_pct(k, n), "n": n, "pooled": len(idx) > 1})
     a = (st.get("performance") or {}).get("all_tracked") or {}
     base = (st.get("base_rate") or {}).get("bad_outcome_rate_pct")
     if base is None and a.get("judged"):
@@ -7845,6 +7845,7 @@ if callable(_stats_report_rules):
     async def stats_report(client, *args, **kwargs):
         rep = await _stats_report_rules(client, *args, **kwargs)
         if isinstance(rep, dict):
+            _hide_outliers(rep)
             rep["rules_version"] = RULES_VERSION
             rep.setdefault("caveats", [])
             note = "Compare outcomes only within the same rules_version when judging precision."
@@ -9747,7 +9748,7 @@ print("[part155] v%s seed empty=soft + /ops/status" % VERSION)
 # Data-driven (track-record): avoid@50 left many bads in caution; shadow score_35
 # kept avoid precision while lifting recall. Low-lift flags had high prior weights.
 VERSION = "3.0.26"
-RULES_VERSION = "2026.11.15.a"
+RULES_VERSION = "2027.01.01.a"
 try:
     app.version = VERSION
     app.openapi_schema = None
@@ -9816,7 +9817,7 @@ def _remap_verdict_score35(result: dict) -> dict:
         new_v = old_v or "caution"
     elif hard_flag_avoid or (score >= _AVOID_AT) or hard_avoid:
         new_v = "avoid"
-    elif score >= _CAUTION_AT:
+    elif score >= _CAUTION_AT or old_v == "caution":  # never downgrade a flag-based caution
         new_v = "caution"
     else:
         new_v = "ok"

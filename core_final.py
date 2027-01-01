@@ -1632,6 +1632,9 @@ def add_verdict(result: dict):
     caution = [f for f in CAUTION_FLAGS if f in flags and f not in ignore]
     if cls == "established":
         caution = [f for f in sorted(AUTHORITY_FLAGS) if f in flags] + caution
+    # unlocked LP alone on a 180-day-old pool is a caution, not an avoid
+    if avoid == ["lp_not_locked"] and (result.get("pair_age_minutes") or 0) >= 180 * 1440:
+        avoid, caution = [], ["lp_not_locked"] + [f for f in caution if f != "lp_not_locked"]
     score = result["risk_score"]
     verdict = "avoid" if avoid or score >= 50 else "caution" if caution or score >= 25 else "ok"
     result["verdict"] = verdict
