@@ -48,15 +48,9 @@ def _is_private_ip(ip: str) -> bool:
         return False
 
 def _real_ip(request) -> str:
-    try:
-        direct = (getattr(getattr(request, "client", None), "host", "") or "").strip()
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff and _is_private_ip(direct):
-            # Render appends real IP first
-            return xff.split(",")[0].strip() or direct
-        return direct or "unknown"
-    except Exception:
-        return "unknown"
+    # one IP rule for the whole app; never trust the first X-Forwarded-For hop
+    from pro_engine import client_ip
+    return client_ip(request)
 
 # simple in-memory buckets: {key: [timestamps]}
 _BUCKETS = {}

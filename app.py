@@ -3044,3 +3044,7 @@ try:
     g["app"] = app
 except Exception as _e_sg:
     print(f"[v144] safety gate FAILED (app still boots): {_e_sg}")
+
+# Outermost layer: keep this last. No try/except on purpose: never boot without the cron guard.
+import hardening
+app = hardening.wrap(app, g)
