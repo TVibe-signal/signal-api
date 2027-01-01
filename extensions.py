@@ -7840,10 +7840,10 @@ async def rules_public():
 
 
 # Optional: stamp rules_version into /stats payload via wrapper if stats_report exists
-_stats_prev = globals().get("stats_report")
-if callable(_stats_prev):
+_stats_report_rules = globals().get("stats_report")
+if callable(_stats_report_rules):
     async def stats_report(client, *args, **kwargs):
-        rep = await _stats_prev(client, *args, **kwargs)
+        rep = await _stats_report_rules(client, *args, **kwargs)
         if isinstance(rep, dict):
             rep["rules_version"] = RULES_VERSION
             rep.setdefault("caveats", [])
